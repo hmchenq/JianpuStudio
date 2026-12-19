@@ -110,7 +110,7 @@
 | --- | --- |
 | `JianpuStudio\` | 完整源码（`app\` 核心模块、`tests\` 测试脚本、`JianpuStudio.spec`、`build.ps1`、`requirements.txt`） |
 | `示例\` | 示例 MIDI、简谱文本、成品/识别测试图片，以及 `使用说明.txt` |
-| GitHub Releases | `简谱工坊-v2.3.4-win10便携版.zip`：解压即用的 Windows 10/11 x64 便携版（单文件夹 onedir，免安装、免每次解压；设置文件与运行库都在同目录，可直接拷贝携带） |
+| GitHub Releases | `JianpuStudio-v2.3.4-win10-portable.zip`：解压即用的 Windows 10/11 x64 便携版（单文件夹 onedir，免安装、免每次解压；设置文件与运行库都在同目录，可直接拷贝携带） |
 
 ## 主要功能
 
