@@ -142,6 +142,8 @@ class PreviewCanvas(QWidget):
     scroll_requested = Signal(int)       # 希望滚动到的 y 像素（画布坐标，居中目标的顶部附近）
     page_changed = Signal(int, int)      # (当前页 1-based, 总页数)
     symbol_clicked = Signal(object)      # 点选音符/休止符/延长线，发出 SymBox
+    symbol_context_menu = Signal(object, object)  # 右键音符：发出 (SymBox, 全局坐标)
+    lyric_zone_context_menu = Signal(object, object)  # 右键音符下方歌词区：发出 (SymBox, 全局坐标)
     zoom_requested = Signal(float)       # 按住 Ctrl 滚轮请求缩放到新的倍率
     measure_resized = Signal(int, float) # 拖动小节线：手动拉伸小节长度 (小节号, 新外宽 px)
     measure_reset = Signal(int)          # 双击小节线：清除该小节的手动拉伸
@@ -167,6 +169,8 @@ class PreviewCanvas(QWidget):
         self._lyric_ctx: dict = {}
         self._lyric_finishing = False
         self.setMouseTracking(True)
+        # 允许画布获得键盘焦点：用于“键盘输入简谱”模式下直接按键输入
+        self.setFocusPolicy(Qt.StrongFocus)
 
     # ------------------------------------------------------------------ 数据
     def set_layout(self, layout: LayoutResult | None, opts: RenderOptions | None):
@@ -561,6 +565,37 @@ class PreviewCanvas(QWidget):
         cands.sort(key=lambda b: (0 if b.kind in ("note", "rest") else 1, b.w * b.h))
         return cands[0]
 
+    def hit_lyric_zone(self, pos):
+        """命中“音符正下方”的歌词区域：返回其正上方最近的那个音符 SymBox（用于右键插入歌词通道）。"""
+        if self.layout is None or self.renderer is None:
+            return None
+        pg = self._pos_to_page(pos)
+        if pg is None:
+            return None
+        idx, px, py = pg
+        cands = []
+        for b in self.layout.symbols_by_page.get(idx, []):
+            if getattr(b, "kind", "") != "note":
+                continue
+            bottom = float(b.y + b.h)
+            # 必须在音符盒子的下方（允许极小容差），最多延伸到其下方若干歌词行的高度
+            if py < bottom - 2.0:
+                continue
+            row_step = float(getattr(b, "lyric_row_step", 0.0) or 0.0)
+            max_down = max(5.2 * float(b.h), 5.0 * row_step)
+            if py - bottom > max_down:
+                continue
+            cx = float(b.x + b.w / 2.0)
+            tol = max(float(b.w) * 0.95, 0.58 * float(b.h))
+            dx = abs(px - cx)
+            if dx > tol:
+                continue
+            cands.append((dx / max(tol, 1.0), py - bottom, b))
+        if not cands:
+            return None
+        cands.sort(key=lambda t: (t[0], t[1]))
+        return cands[0][2]
+
     def _pos_to_page(self, pos):
         """控件坐标 -> (页索引, 页面 x, 页面 y)，无效时返回 None。"""
         if self.layout is None or self.renderer is None:
@@ -606,6 +641,23 @@ class PreviewCanvas(QWidget):
         return cands[0]
 
     def mousePressEvent(self, event):
+        # 点击画布时把键盘焦点交给画布，便于直接键盘输入简谱（不抢占输入框/下拉框焦点）
+        if event.button() in (Qt.LeftButton, Qt.RightButton):
+            try:
+                self.setFocus(Qt.MouseFocusReason)
+            except Exception:
+                pass
+        if event.button() == Qt.RightButton:
+            sb = self.hit_symbol(event.position())
+            if sb is not None and getattr(sb, "kind", "") != "blank":
+                self.symbol_context_menu.emit(sb, event.globalPosition().toPoint())
+                event.accept()
+                return
+            zb = self.hit_lyric_zone(event.position())
+            if zb is not None:
+                self.lyric_zone_context_menu.emit(zb, event.globalPosition().toPoint())
+                event.accept()
+                return
         if event.button() == Qt.LeftButton:
             h = self.hit_measure_handle(event.position())
             if h is not None:

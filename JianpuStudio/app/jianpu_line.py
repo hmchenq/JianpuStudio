@@ -89,6 +89,9 @@ def value_to_glyph(v: Fraction) -> tuple[int, bool, int]:
     if v >= 1:
         if v == Fraction(3, 2):
             return 0, True, 0
+        if v.denominator == 2 and v > Fraction(3, 2):
+            # 2.5 拍 = 附点四分（1.5）+ 1 条增时线；3.5 拍 = 附点 + 2 条增时线……
+            return 0, True, int(v) - 1
         return 0, False, int(v) - 1
     table = {
         Fraction(3, 4): (1, True, 0), Fraction(1, 2): (1, False, 0),
@@ -99,12 +102,15 @@ def value_to_glyph(v: Fraction) -> tuple[int, bool, int]:
     return table.get(v, (0, False, 0))
 
 
-def decompose_duration(dur: Fraction, max_parts: int = 6) -> list[Fraction]:
-    """把任意时值拆分为可用单个简谱符号表示的若干段（用连线相接）。"""
+def decompose_duration(dur: Fraction, max_parts: int = 6, dotted_long: bool = False) -> list[Fraction]:
+    """把任意时值拆分为可用单个简谱符号表示的若干段（用连线相接）。
+    dotted_long=True 时，2.5/3.5/… 拍优先写成“附点 + 增时线”（如 5. -），排版更接近专业简谱。"""
     if dur <= 0:
         return []
     # 单个连音时值（如三连音 1/3、五连音 2/5、七连音 2/7）直接作为一段，使用其记谱符形
     if is_tuplet_dur(dur):
+        return [dur]
+    if dotted_long and Fraction(3, 2) < dur <= Fraction(13, 2) and dur.denominator == 2:
         return [dur]
     pool = _DOTTED if dur <= Fraction(3, 2) else _PLAIN_LONG
     parts: list[Fraction] = []
@@ -132,12 +138,31 @@ def decompose_duration(dur: Fraction, max_parts: int = 6) -> list[Fraction]:
     return parts
 
 
+# 装饰音记号编码（用于简谱文本 DSL；调色板/帮助中给出中文名）
+ORNAMENT_CODES = [
+    ("slide_up", "↑"),        # 上滑音
+    ("slide_down", "↓"),      # 下滑音
+    ("mordent", "w"),         # 波音（上波音 / 单波音）
+    ("mordent_lower", "W"),   # 下波音
+    ("mordent_double", "x"),  # 复波音
+    ("trill", "t"),           # 短颤音 tr
+    ("trill_long", "T"),      # 长颤音 tr~~~~
+    ("turn", "u"),            # 顺回音
+    ("turn_inv", "U"),        # 逆回音
+]
+ORNAMENT_TO_CODE = {k: v for k, v in ORNAMENT_CODES}
+ORNAMENT_FROM_CODE = {v: k for k, v in ORNAMENT_CODES}
+ORNAMENT_ORDER = [k for k, _ in ORNAMENT_CODES]
+
+
 @dataclass
 class JPitch:
     acc: str
     digit: int
     octave: int
     midi: int
+    after: bool = False        # 后倚音（挂在前一主音右上方）
+    long: bool = False         # 长倚音（无斜线）
 
 
 @dataclass
@@ -181,6 +206,7 @@ class JSymbol:
     accent: bool = False
     fermata: bool = False
     breath: bool = False
+    ornaments: set = field(default_factory=set)   # 装饰音集合（见 ORNAMENT_CODES）
     start: Fraction = Fraction(0)
     dur: Fraction = Fraction(1)
     measure: int = 0
@@ -199,24 +225,35 @@ class JSymbol:
                 parts.append(p.acc + str(p.digit) + ("'" * p.octave if p.octave > 0 else "," * (-p.octave)))
             base = "[" + " ".join(parts) + "]"
         prefix = ""
+        post_gs = []
         if self.kind == "note" and self.graces:
             gt = []
             for p in self.graces:
                 g = p.acc + str(p.digit) + ("'" * p.octave if p.octave > 0 else "," * (-p.octave))
-                gt.append("^" + g)
-            prefix = " ".join(gt) + " "
+                if getattr(p, "after", False):
+                    post_gs.append("^" + ("l" if getattr(p, "long", False) else "") + g)
+                else:
+                    gt.append("^" + ("l" if getattr(p, "long", False) else "") + g)
+            if gt:
+                prefix = " ".join(gt) + " "
         suffix = ""
         if self.aug_dot:
             suffix += "."
         suffix += "_" * self.underlines
         if self.tie_out:
             suffix += "~"
+        orns = set(getattr(self, "ornaments", None) or ())
+        for oid in ORNAMENT_ORDER:
+            if oid in orns:
+                suffix += ORNAMENT_TO_CODE[oid]
         if getattr(self, "accent", False):
             suffix += ">"
         if getattr(self, "fermata", False):
             suffix += "*"
         if getattr(self, "breath", False):
             suffix += "!"
+        if post_gs:
+            suffix += "".join(post_gs)
         return prefix + base + suffix
 
 
@@ -239,7 +276,8 @@ class JLine:
 def _build_items(tracks: list[Track], source_indices: list[int] | None = None,
                  extend_end: Fraction | None = None,
                  others: list[Track] | None = None,
-                 blank_rests: bool = False) -> list[tuple[Fraction, Fraction, list | None, bool]]:
+                 blank_rests: bool = False,
+                 split_voices: bool = False) -> list[tuple[Fraction, Fraction, list | None, bool]]:
     """生成连续的音符/休止片段：[(start, end, tones|None, is_blank)]。
 
     每个事件 onsets 包含：从该时刻起仍在发声的所有音（跨过其他音轨/声部起始点的长音会被
@@ -296,17 +334,23 @@ def _build_items(tracks: list[Track], source_indices: list[int] | None = None,
         end = min(natural_end, next_onset) if next_onset is not None else natural_end
         if end <= cursor:
             continue
-        # 同一音高去重（可能来自不同音轨的叠写），保留全部来源并取最长结束时刻
-        by_pitch: dict[int, dict] = {}
+        # 同一音高去重：默认（多轨同行/和弦）保留全部来源并取最长结束时刻；
+        # 单轨合并（split_voices=True）时不同音轨各自是独立声部行，同音高也必须按音轨分开保留，
+        # 否则齐唱/同度叠写（如女高音 3 与女低音 3_）会合并成一个数字，吞掉其中一条音轨的时值。
+        by_pitch: dict = {}
         for st, en, p, gidx, nidx in active:
-            d = by_pitch.get(p)
+            key = (gidx, p) if split_voices else p
+            d = by_pitch.get(key)
             if d is None:
-                by_pitch[p] = {"pitch": p, "end": en, "src": [(gidx, nidx)], "carried": st < onset}
+                by_pitch[key] = {"pitch": p, "end": en, "src": [(gidx, nidx)], "carried": st < onset}
             else:
                 d["end"] = max(d["end"], en)
                 d["src"].append((gidx, nidx))
                 d["carried"] = bool(d["carried"] or (st < onset))
-        tones = [by_pitch[p] for p in sorted(by_pitch)][:6]
+        if split_voices:
+            tones = [by_pitch[k] for k in sorted(by_pitch, key=lambda k: (k[1], k[0]))][:12]
+        else:
+            tones = [by_pitch[p] for p in sorted(by_pitch)][:6]
         items.append((onset, end, tones, False))
         cursor = end
     if extend_end is not None and cursor < extend_end:
@@ -322,7 +366,7 @@ def build_line(tracks: list[Track], score: Score, name: str, source_indices: lis
     merge_voices = len(tracks) > 1
     primary_g = int(source_indices[0]) if (merge_voices and source_indices) else -1
     items = _build_items(tracks, source_indices, extend_end=extend_end, others=others,
-                         blank_rests=blank_rests)
+                         blank_rests=blank_rests, split_voices=merge_voices)
     line = JLine(name=name, source_indices=list(source_indices))
     if not items:
         return line
@@ -365,7 +409,7 @@ def build_line(tracks: list[Track], score: Score, name: str, source_indices: lis
             boundary = (m_idx + 1) * mlen
             seg_end = min(e, boundary)
             seg_dur = seg_end - t
-            parts = decompose_duration(seg_dur)
+            parts = decompose_duration(seg_dur, dotted_long=True)
             consumed = Fraction(0)
             for j, v in enumerate(parts):
                 if kind == "blank":
@@ -498,6 +542,9 @@ def build_line(tracks: list[Track], score: Score, name: str, source_indices: lis
                                             sym.fermata = True
                                         if getattr(nt_src, "breath", False):
                                             sym.breath = True
+                                        _orns = getattr(nt_src, "ornaments", None)
+                                        if _orns:
+                                            sym.ornaments |= set(_orns)
                                         lyr = getattr(nt_src, "lyric", "")
                                         try:
                                             verses = nt_src.all_lyrics()
@@ -561,32 +608,42 @@ def build_line(tracks: list[Track], score: Score, name: str, source_indices: lis
                 k = j
             else:
                 k += 1
-    # 倚音：挂到其后第一个主音的左上方（不占独立拍位 / 小节宽度）
+    # 倚音：前倚音挂到其后第一个主音的左上（g < 主音）；后倚音挂到其前一主音的右上（g <= 前一主音）
     graces: list[tuple] = []
     for k, tr in enumerate(tracks):
         for n in tr.notes:
             if getattr(n, "grace", False):
-                graces.append((n.start, n.pitch))
+                graces.append((n.start, n.pitch, bool(getattr(n, "grace_after", False)),
+                               bool(getattr(n, "grace_long", False))))
     if graces:
         note_syms = sorted(
-            [(sym.start, sym) for m in line.measures for sym in m.symbols if sym.kind == "note"],
-            key=lambda x: x[0])
+            [(m.start, sym.start, sym) for m in line.measures for sym in m.symbols if sym.kind == "note"],
+            key=lambda x: x[1])
         if note_syms:
-            for gs, gp in sorted(graces, key=lambda x: (x[0], x[1])):
+            for gs, gp, gafter, glong in sorted(graces, key=lambda x: (x[0], x[3], x[2], x[1])):
                 target = None
-                for st, sym in note_syms:
-                    if st >= gs:
-                        target = sym
-                        break
-                if target is None:
-                    target = note_syms[-1][1]
+                if gafter:
+                    for ms, st, sym in note_syms:
+                        if st <= gs:
+                            target = sym
+                        else:
+                            break
+                    if target is None:
+                        target = note_syms[0][2]
+                else:
+                    for ms, st, sym in note_syms:
+                        if st >= gs:
+                            target = sym
+                            break
+                    if target is None:
+                        target = note_syms[-1][2]
                 tonic_g, flats_g = key_at(gs)
                 acc, digit, octv = pitch_to_jianpu(gp, tonic_g, flats_g)
-                target.graces.append(JPitch(acc, digit, octv, gp))
+                target.graces.append(JPitch(acc, digit, octv, gp, after=gafter, long=glong))
             for m in line.measures:
                 for sym in m.symbols:
                     if sym.graces:
-                        sym.graces.sort(key=lambda p: p.midi)
+                        sym.graces.sort(key=lambda p: (bool(getattr(p, "after", False)), p.midi))
     return line
 
 
@@ -639,21 +696,42 @@ def convert_notes_to_grace(track: Track, targets: list[Note]) -> int:
 
 def build_lines(score: Score, mode: str, pad_other: bool = False, blank_rests: bool = False) -> list[JLine]:
     """根据输出模式（'multi' 多轨 | 'single' 合并单轨）生成简谱行列表。
-    pad_other：多轨分行时把所有音轨补到相同的总时长——某音轨不发音处按 blank_rests 显示为空白（True）或 0（False）。"""
-    sel = [(i, t) for i, t in enumerate(score.tracks) if t.selected and t.notes]
+    pad_other：多轨分行时把所有音轨补到相同的总时长——某音轨不发音处按 blank_rests 显示为空白（True）或 0（False）。
+    score.min_measures：新建空白简谱预置的空白小节数；音符不足时自动用休止符补足到该小节数。"""
+    mm = max(0, int(getattr(score, "min_measures", 0) or 0))
+    mlen = score.measure_len
+    min_end = mlen * mm
+    all_sel = [(i, t) for i, t in enumerate(score.tracks) if t.selected]
+    sel = [(i, t) for i, t in all_sel if t.notes]
     if not sel:
-        return []
+        if mm <= 0 or not all_sel:
+            return []
+        sel = all_sel
+    elif any(not t.notes for _, t in all_sel):
+        # 有空白音轨混在多轨里（如右键插入的新音轨）时，也把它排成整小节休止的空白行
+        sel = all_sel
+    has_empty = any(not t.notes for _, t in sel)
     lines: list[JLine] = []
     if mode == "single":
         idxs = [i for i, _ in sel]
         name = "合并声部" if len(sel) > 1 else sel[0][1].name
-        lines.append(build_line([t for _, t in sel], score, name, idxs))
+        total_end = max([t.end for _, t in sel] + ([min_end] if mm > 0 else [Fraction(0)]))
+        lines.append(build_line([t for _, t in sel], score, name, idxs,
+                                extend_end=total_end if (mm > 0 or has_empty) else None))
     else:
-        total_end = max((t.end for _, t in sel), default=Fraction(0))
+        total_end = max([t.end for _, t in sel] + ([min_end] if mm > 0 else [Fraction(0)]))
+        if mm <= 0 and has_empty:
+            # 没有预置小节数但存在空白音轨：把总时长向上取整到整小节，让空轨显示完整休止小节
+            if total_end > 0 and mlen > 0:
+                total_end = ((total_end + mlen - 1) // mlen) * mlen
+            elif mlen > 0:
+                total_end = mlen
         for i, t in sel:
             others = [ot for j, ot in sel if j != i]
+            need_min_pad = (mm > 0 or has_empty) and t.end < total_end
+            pad_multi = pad_other and len(sel) > 1
             lines.append(build_line([t], score, t.name, [i],
-                                    extend_end=total_end if pad_other and len(sel) > 1 else None,
-                                    others=others if pad_other and len(sel) > 1 else None,
-                                    blank_rests=bool(blank_rests and pad_other and len(sel) > 1)))
+                                    extend_end=(total_end if (pad_multi or need_min_pad or not t.notes or has_empty) else None),
+                                    others=others if pad_multi else None,
+                                    blank_rests=bool(blank_rests and pad_multi)))
     return lines

@@ -21,21 +21,22 @@ class JianpuRenderer:
         self._fonts: dict[tuple, QFont] = {}
         self._fm: dict[tuple, QFontMetricsF] = {}
 
-    def _font(self, family: str, size: float, bold: bool) -> QFont:
-        key = (family, int(round(size)), bold)
+    def _font(self, family: str, size: float, bold: bool, italic: bool = False) -> QFont:
+        key = (family, int(round(size)), bold, italic)
         if key not in self._fonts:
             f = QFont(family or self.opts.font_family or "KaiTi")
             f.setPixelSize(max(1, int(round(size))))
             f.setBold(bold)
+            f.setItalic(italic)
             f.setHintingPreference(QFont.PreferNoHinting)
             self._fonts[key] = f
             self._fm[key] = QFontMetricsF(f)
         return self._fonts[key]
 
-    def _adv(self, family: str, size: float, bold: bool, text: str) -> float:
-        key = (family, int(round(size)), bold)
+    def _adv(self, family: str, size: float, bold: bool, text: str, italic: bool = False) -> float:
+        key = (family, int(round(size)), bold, italic)
         if key not in self._fm:
-            self._font(family, size, bold)
+            self._font(family, size, bold, italic)
         return self._fm[key].horizontalAdvance(text)
 
     # ------------------------------------------------------------------ 单页绘制
@@ -50,14 +51,14 @@ class JianpuRenderer:
         for it in (items if items is not None else self.layout.pages[page_idx]):
             k = it.kind
             if k == "text":
-                f = self._font(it.family or self.opts.font_family, it.size, it.bold)
+                f = self._font(it.family or self.opts.font_family, it.size, it.bold, it.italic)
                 painter.setFont(f)
                 painter.setPen(QPen(QColor(it.color)))
                 x = it.x
                 if it.align == "center":
-                    x -= self._adv(it.family or self.opts.font_family, it.size, it.bold, it.text) / 2.0
+                    x -= self._adv(it.family or self.opts.font_family, it.size, it.bold, it.text, it.italic) / 2.0
                 elif it.align == "right":
-                    x -= self._adv(it.family or self.opts.font_family, it.size, it.bold, it.text)
+                    x -= self._adv(it.family or self.opts.font_family, it.size, it.bold, it.text, it.italic)
                 painter.drawText(QPointF(x, it.y), it.text)
             elif k == "line":
                 pen = QPen(QColor(it.color), max(0.4, it.width))
@@ -91,6 +92,36 @@ class JianpuRenderer:
                 cy1 = min(it.y, it.y2) - it.lift
                 path.cubicTo(it.x + dx * 0.26, cy1, it.x2 - dx * 0.26, cy1, it.x2, it.y2)
                 painter.drawPath(path)
+            elif k == "path":
+                qp = QPainterPath()
+                for cmd in (it.path or []):
+                    if not cmd:
+                        continue
+                    op = cmd[0]
+                    try:
+                        if op == "M" and len(cmd) >= 3:
+                            qp.moveTo(float(cmd[1]), float(cmd[2]))
+                        elif op == "L" and len(cmd) >= 3:
+                            qp.lineTo(float(cmd[1]), float(cmd[2]))
+                        elif op == "C" and len(cmd) >= 7:
+                            qp.cubicTo(float(cmd[1]), float(cmd[2]), float(cmd[3]),
+                                       float(cmd[4]), float(cmd[5]), float(cmd[6]))
+                        elif op == "Q" and len(cmd) >= 5:
+                            qp.quadTo(float(cmd[1]), float(cmd[2]), float(cmd[3]), float(cmd[4]))
+                        elif op == "Z":
+                            qp.closeSubpath()
+                    except Exception:
+                        continue
+                if it.fill:
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QBrush(QColor(it.color)))
+                else:
+                    pen = QPen(QColor(it.color), max(0.5, it.width))
+                    pen.setCapStyle(Qt.RoundCap if it.cap == "round" else Qt.FlatCap)
+                    pen.setJoinStyle(Qt.RoundJoin if it.cap == "round" else Qt.MiterJoin)
+                    painter.setPen(pen)
+                    painter.setBrush(Qt.NoBrush)
+                painter.drawPath(qp)
         painter.restore()
 
     def paint_background(self, painter: QPainter, page_idx: int, origin_x: float = 0.0,

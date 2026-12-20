@@ -130,6 +130,36 @@ QLabel#errText { color: #F26B6B; font-size: 12px; }
 QLabel#bigTitle { font-size: 15px; font-weight: 600; color: #FFFFFF; }
 QFrame#transport { background: #1C1C1C; border: 1px solid #2E2E2E; border-radius: 0px; }
 QFrame#divider { background: #2E2E2E; max-height: 1px; min-height: 1px; border: none; }
+
+/* ---------- v2.7 单行标题栏（程序名 + 菜单 + 短分隔线 + 窗口控制；功能按钮在下方独立工具栏） ---------- */
+QWidget#centralRoot, QWidget#bodyRoot { background: #111111; }
+QWidget#appTitleBar { background: #1C1C1C; border-bottom: 1px solid #2A2A2A; }
+QLabel#brandLabel { color: #D6D6D6; font-size: 13px; font-weight: 400; padding: 0px 14px 0px 14px; background: transparent; }
+QFrame#titleSep { background: #313846; border: none; }
+QMenuBar#titleMenuBar { background: transparent; border: none; padding: 0px; margin: 0px; }
+QMenuBar#titleMenuBar::item { padding: 11px 10px; margin: 0px; background: transparent; color: #D6D6D6; }
+QMenuBar#titleMenuBar::item:selected { background: #2B303B; color: #FFFFFF; }
+QToolBar#mainToolBar { background: #1C1C1C; border: none; border-bottom: 1px solid #2E2E2E; padding: 1px 8px; spacing: 0px; }
+QToolBar#mainToolBar QToolButton { background: transparent; border: 1px solid transparent; border-radius: 0px; padding: 4px 12px; color: #E6E6E6; font-size: 13px; }
+QToolBar#mainToolBar QToolButton:hover { background: #2D2D2D; border: 1px solid #454545; color: #FFFFFF; }
+QToolBar#mainToolBar QToolButton:pressed { background: #3A3A3A; }
+QToolBar#mainToolBar::separator { background: #3A3A3A; width: 1px; margin: 6px 6px; }
+QPushButton#winMinBtn, QPushButton#winMaxBtn, QPushButton#winCloseBtn {
+    background: transparent; border: none; border-radius: 0px; padding: 0px; color: #CFD6E4; font-size: 13px;
+}
+QPushButton#winMinBtn:hover, QPushButton#winMaxBtn:hover { background: #2B303B; color: #FFFFFF; }
+QPushButton#winMinBtn:pressed, QPushButton#winMaxBtn:pressed { background: #363E4D; }
+QPushButton#winCloseBtn:hover { background: #E81123; color: #FFFFFF; }
+QPushButton#winCloseBtn:pressed { background: #B20F1D; }
+
+/* ---------- v2.7 组别胶囊标签 ---------- */
+QPushButton#groupPill {
+    background: #1B2D43; border: 1px solid #34567B; border-radius: 11px; padding: 1px 9px;
+    color: #A9CDF6; font-size: 11px; font-weight: 600;
+}
+QPushButton#groupPill:hover { background: #24405F; border-color: #5B9BE0; color: #FFFFFF; }
+QPushButton#groupPill:pressed { background: #15263A; }
+QWidget#rightDock { background: transparent; }
 """
 
 

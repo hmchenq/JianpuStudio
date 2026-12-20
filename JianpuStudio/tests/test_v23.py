@@ -105,14 +105,16 @@ class V23TextTests(unittest.TestCase):
 
     def test_clone_preserves_everything(self):
         sc = parse_jianpu_text(CHOIR_TXT)
-        sc.dynamics[1] = "mf"
+        sc.tracks[0].dynamics[1] = "mf"
         sc.voltas[1] = "1."
         sc.repeat_end[1] = 2
         sc.key_changes.append((2, 7, False, "转1=G"))
         sc.tracks[0].label = "S."
         c = sc.clone()
         self.assertEqual(c.subtitle, "合唱谱")
-        self.assertEqual(c.dynamics, {1: "mf", 3: "f"})
+        # v2.5 起力度/渐强按音轨保存（不再把第 4 音轨的 @f 混进第 1 音轨）
+        self.assertEqual(c.tracks[0].dynamics, {1: "mf"})
+        self.assertEqual(c.tracks[3].dynamics, {3: "f"})
         self.assertEqual(c.voltas.get(1), "1.")
         self.assertEqual(c.voltas.get(3), "1.")
         self.assertEqual(c.repeat_end.get(1), 2)
@@ -122,10 +124,10 @@ class V23TextTests(unittest.TestCase):
         self.assertEqual(c.tracks[0].label, "S.")
         self.assertEqual(c.tracks[0].notes[0].lyric_for_verse(1), "二")
         c.tracks[0].notes[0].set_lyric_for_verse(1, "改")
-        c.dynamics[1] = "ff"
+        c.tracks[0].dynamics[1] = "ff"
         c.repeat_start.add(2)
         self.assertEqual(sc.tracks[0].notes[0].lyric_for_verse(1), "二")
-        self.assertEqual(sc.dynamics[1], "mf")
+        self.assertEqual(sc.tracks[0].dynamics[1], "mf")
         self.assertNotIn(2, sc.repeat_start)
 
 
@@ -142,12 +144,13 @@ class V23SingleMergeTieTests(unittest.TestCase):
         ln = build_lines(s, "single")[0]
         notes = [x for x in ln.measures[0].symbols if x.kind == "note"]
         self.assertEqual([x.start for x in notes], [F(0), F(1), F(2), F(3)])
-        # 第 2、3 拍旋律重新起音：不能从上列画延音线进新起音的 C4 数字
-        self.assertFalse(notes[1].tie_in, "第 2 拍重新起音的旋律 C4 不应带延音线")
-        self.assertFalse(notes[2].tie_in, "第 3 拍重新起音的旋律 C4 不应带延音线")
-        # 第 4 拍：旋律 D4 重新起音（无延音）；但和弦 C4 仍在持续，应从第 3 拍延续下来
+        # 第 2、3 拍旋律重新起音：旋律音本身不能带延音线（持续和弦的隐藏延续音仍保留内部 tie_in_idx 但不画弧线）
+        self.assertFalse(notes[1].tie_in_idx - notes[1].hidden_idx, "第 2 拍重新起音的旋律 C4 不应带延音线")
+        self.assertFalse(notes[2].tie_in_idx - notes[2].hidden_idx, "第 3 拍重新起音的旋律 C4 不应带延音线")
+        # 第 4 拍：旋律 D4 重新起音（无延音）；但和弦 C4 仍在持续，应从第 3 拍延续下来（隐藏音）
         self.assertTrue(notes[3].tie_in)
         self.assertIn(0, notes[3].tie_in_idx)
+        self.assertIn(0, notes[3].hidden_idx)
         p0 = notes[3].pitches[0]
         self.assertEqual(p0.midi, 60)
 
@@ -156,7 +159,7 @@ class V23ChoirLayoutTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.sc = parse_jianpu_text(CHOIR_TXT)
-        cls.opts = RenderOptions(spacing_model="reference", measures_per_line=0)
+        cls.opts = RenderOptions(spacing_model="reference", measures_per_line=0, choir_bracket="square")
         cls.lay = layout_score(cls.sc, cls.opts, "choir")
 
     @staticmethod
@@ -181,6 +184,15 @@ class V23ChoirLayoutTests(unittest.TestCase):
         self.assertEqual(len(gy), 4, gy)
         vlines = [it for it in pg if getattr(it, "kind", "") == "line"
                   and abs(it.x - it.x2) < 0.1 and abs(it.y - it.y2) > 150]
+        if not vlines:
+            # v2.4 起合唱系统括号为填充矢量路径（方括号 / 花括号），不再用三条直线拼接
+            def _path_h(it):
+                if getattr(it, "kind", "") != "path" or not getattr(it, "path", None):
+                    return 0.0
+                ys = [cmd[i] for cmd in it.path for i in range(2, len(cmd), 2)
+                      if isinstance(cmd[i], (int, float))]
+                return (max(ys) - min(ys)) if ys else 0.0
+            vlines = [it for it in pg if _path_h(it) > 150]
         self.assertTrue(vlines, "缺少左侧合唱连括号")
 
         # 每轨歌词在各自声部音符正下方：S 轨两段词上下排列，A 轨第 1 段在 A 轨下方
@@ -486,7 +498,8 @@ class V231SingleMergeLayoutTests(unittest.TestCase):
 
 
     def test_merged_same_pitch_follows_primary_melody_duration(self):
-        # 旋律 6_ 与伴奏和弦中的 6（二分音符）同音高同时起音：数字的符形必须按主声部八分音符标减时线
+        # 旋律 6_ 与伴奏和弦中的 6（二分音符）同音高同时起音：单轨合并按音轨固定分行，
+        # 两轨各自保留一个 6（不再合并吞掉时值），旋律行 6 八分音符标减时线，伴奏行 6 二分音符无减时线。
         s = Score(title="t", tonic=2, use_flats=True, time_num=4, time_den=4)
         s.tracks.append(Track("旋律", notes=[Note(75, F(0), F(1)), Note(75, F(1), F(1)),
                                               Note(72, F(2), F(1, 2)), Note(70, F(5, 2), F(1, 2)),
@@ -494,11 +507,16 @@ class V231SingleMergeLayoutTests(unittest.TestCase):
         s.tracks.append(Track("伴奏", notes=[Note(63, F(0), F(2)), Note(67, F(0), F(2)), Note(70, F(0), F(2)),
                                               Note(68, F(2), F(2)), Note(72, F(2), F(2)), Note(75, F(2), F(2))]))
         ln = build_lines(s, "single")[0]
-        col = ln.measures[0].symbols[2]  # start=2，旋律 6_ 与和弦 6 同音高合并
+        col = ln.measures[0].symbols[2]  # start=2，旋律 6_ 与和弦 6 同音高同拍起音
         self.assertEqual(col.start, F(2))
         merged_ti = [i for i, p in enumerate(col.pitches) if p.midi == 72]
-        self.assertEqual(len(merged_ti), 1)
-        self.assertEqual(col.tone_glyph[merged_ti[0]][0], 1, "被伴奏长音合并的同音必须保留主声部八分音符的减时线")
+        self.assertEqual(len(merged_ti), 2, "单轨合并按音轨固定分行：旋律与伴奏的同音 6 各自保留")
+        mel_ti = [i for i in merged_ti if any(g == 0 for g, _n in col.tone_src[i])]
+        acc_ti = [i for i in merged_ti if any(g == 1 for g, _n in col.tone_src[i])]
+        self.assertEqual(len(mel_ti), 1)
+        self.assertEqual(len(acc_ti), 1)
+        self.assertEqual(col.tone_glyph[mel_ti[0]][0], 1, "旋律行 6 必须保留八分音符的减时线")
+        self.assertEqual(col.tone_glyph[acc_ti[0]][0], 0, "伴奏行 6 是二分音符，不应被旋律的减时线污染")
 
 
     def test_single_merge_underlines_stay_joined_across_varying_chord_columns(self):

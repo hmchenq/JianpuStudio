@@ -10,7 +10,7 @@ from typing import Optional
 
 from PySide6.QtGui import QFont, QFontMetricsF
 
-from .jianpu_line import JLine, JMeasure, JSymbol, build_lines, value_to_glyph
+from .jianpu_line import ORNAMENT_ORDER, JLine, JMeasure, JSymbol, build_lines, value_to_glyph
 from .model import Score
 from .theory import key_label
 
@@ -45,7 +45,6 @@ LAYOUT_RULE_IDS = [
     "spacing",      # 音符间距系数
     "duration",     # 时值间距（只影响非标准音符；附点追加一半间距）
     "spacing_model",# 间距模型：参考谱近似均匀 / 按拍比例＋最小字距
-    "acc_float",    # 升降号浮标（缩小写在音符左上、不占长度）
     "fix_measure",  # 固定小节长度（按字号 S 的倍数指定）
     "balance",      # 小节长度均衡（各小节统一到同一宽度）
     "manual_stretch", # 手动拉伸小节长度（在预览中拖动小节线，逐个覆盖小节宽度）
@@ -92,7 +91,8 @@ class RenderOptions:
     symmetric_edges: bool = True       # 首尾留白对称规则：小节第一个音与最后一个音到小节线的距离相等
     balance_measures: bool = True      # 小节长度均衡：各小节统一到同一宽度（尽量均一）
     pad_last_measure: bool = True      # 曲尾不足一小节时用休止符 0 补足
-    accidental_float: bool = True      # 升降号浮标：缩小写在音符左上方，写在间距中不占长度
+    accidental_float: bool = True      # 旧版选项（v2.4 起升降号始终以浮标写在音符左上角、不占间距；保留字段兼容旧配置）
+    choir_bracket: str = "none"        # 兼容旧接口/测试：未显式设置括号样式时的兜底值；v2.7 起默认不括、界面已移除“默认括号”
     auto_fit: bool = True              # 越界自动收紧：小节 / 整行过宽时按比例收紧音符间距，绝不越出页宽
     orphan_adjust: bool = True         # 自动换行时避免末行只剩孤零零 1 小节
     pad_other_tracks: bool = True      # 多轨分行时把各音轨补到总时长相同时（其余音轨不发音处按下面方式填充）
@@ -189,6 +189,10 @@ class RenderOptions:
             opts.other_track_rest = "zero"
         if str(opts.spacing_model) not in ("reference", "beat"):
             opts.spacing_model = "reference"
+        if str(opts.choir_bracket) not in ("square", "brace", "none"):
+            opts.choir_bracket = "none"
+        # v2.7：去掉“默认括号”控件，默认不括；旧配置里保存的 choir_bracket 不再生效（避免旧值继续兜底画括号）
+        opts.choir_bracket = "none"
         opts.fix_measure_s = max(4.0, min(40.0, float(opts.fix_measure_s or 10.5)))
         if not isinstance(opts.manual_measure_w, dict):
             opts.manual_measure_w = {}
@@ -225,7 +229,7 @@ def options_from_preset(name: str, base: Optional[RenderOptions] = None) -> Rend
 # ----------------------------------------------------------------------------- 图元
 @dataclass
 class Item:
-    kind: str                      # text | line | circle | arc | rect
+    kind: str                      # text | line | circle | arc | rect | ellipse | path
     x: float = 0.0
     y: float = 0.0
     x2: float = 0.0
@@ -235,6 +239,7 @@ class Item:
     color: str = "#000000"
     family: str = ""
     bold: bool = False
+    italic: bool = False
     align: str = "left"            # left | center | right（x 为左端/中心/右端）
     width: float = 1.0             # 线宽
     w: float = 0.0                 # rect 宽 / ellipse 直径
@@ -243,6 +248,9 @@ class Item:
     lift: float = 0.0              # 弧的拱高
     cap: str = "round"             # 线端样式 round | flat
     rot: float = 0.0               # ellipse 旋转角度（度）
+    # 通用矢量路径：命令列表 ("M",x,y) / ("L",x,y) / ("C",x1,y1,x2,y2,x,y) / ("Q",x1,y1,x,y) / ("Z",)
+    path: list = field(default_factory=list)
+    fill: bool = False             # path 是否填充（否则描边，线宽 width）
 
 
 @dataclass
@@ -304,7 +312,21 @@ class _LayoutEngine:
         self.jlines = lines
         self.o = opts
         self.mode = mode or "multi"
-        self.choir = (self.mode == "choir")
+        # v2.7.5：新增“总谱模式”（score）：与合唱总谱一样多声部纵向对齐，
+        # 但固定显示全部声部，不启用“按小节发声自动显隐声部”，适合普通乐器总谱。
+        self.choir = (self.mode in ("choir", "score"))
+        self.fixed_score = (self.mode == "score")
+        # v2.7.7：单轨合并按“每条音轨固定占自己的声部行”排（不再按音高混排各轨）：
+        # 先算每条音轨的最大同时发声数（复音和弦深度，至少 1 行），再按所选音轨顺序累加出各轨起始行。
+        # 四声部合唱（每轨单音）→ 第 1/2/3/4 轨分别固定在 0/1/2/3 行；旋律 + 三音和弦伴奏 → 旋律 0 行、和弦 1..3 行。
+        self._voice_lane_base: dict[int, float] = {}
+        if self.mode == "single" and lines:
+            _src_idx = list(getattr(lines[0], "source_indices", []) or [])
+            if len(_src_idx) > 1:
+                _lane = 0.0
+                for _g in _src_idx:
+                    self._voice_lane_base[int(_g)] = _lane
+                    _lane += float(max(1, self._track_polyphony(int(_g))))
         self.content_x_off = 0.0   # 合唱总谱左侧括号/声部标签占用的缩进
         self.S = int(round(opts.font_size * 96.0 / 72.0))
         o = opts
@@ -320,7 +342,9 @@ class _LayoutEngine:
         self._has_score_marks = bool(getattr(sc, "repeat_start", None) or getattr(sc, "repeat_end", None)
                                      or getattr(sc, "voltas", None) or getattr(sc, "dynamics", None)
                                      or getattr(sc, "hairpins", None) or getattr(sc, "key_changes", None)
-                                     or getattr(sc, "tempo_changes", None))
+                                     or getattr(sc, "tempo_changes", None)
+                                     or any(getattr(t, "dynamics", None) or getattr(t, "hairpins", None)
+                                            for t in (getattr(sc, "tracks", None) or [])))
         self._has_key_changes = bool(getattr(sc, "key_changes", None))
         self.page_bg = o.page_bg
         self.note_color = o.note_color
@@ -384,13 +408,13 @@ class _LayoutEngine:
         self._acc_w = {"": 0.0}
         for a in ("#", "b"):
             self._acc_w[a] = fm.horizontalAdvance(a) * 0.78
-        # 浮标式升降号（像调号 1=♭B 那样：缩小、加粗、写在音符左上方；写在间距中，不占音符长度）
-        self.acc_float_px = max(8, int(round(S * 0.52)))
-        self.acc_float_dy = 0.46 * S
-        ffm = self._fm(self.ui_family, self.acc_float_px, True)
-        self._acc_fw = {"": 0.0}
-        for a in ("#", "b"):
-            self._acc_fw[a] = ffm.horizontalAdvance(a)
+        # 浮标式升降号：缩小写在音符左上角（贴在数字左上方），不占间距、不占音符空间
+        self.acc_float_px = max(8, int(round(S * 0.50)))
+        self.acc_float_dy = 0.44 * S
+        self.acc_glyph = {"#": "♯", "b": "♭"}
+        self.acc_family = "Segoe UI Symbol"
+        ffm = self._fm(self.ui_family, self.acc_float_px, False)
+        self._acc_fw = {a: ffm.horizontalAdvance(a) for a in ("#", "b")}
 
         self.pages: list[list[Item]] = []
         self.symbols: list[SymBox] = []
@@ -519,10 +543,11 @@ class _LayoutEngine:
         x += fm_key.horizontalAdvance(prefix) + mp * 0.02
         if acc:
             acc_px = mp * 0.72
-            acc_w = self._fm(self.ui_family, acc_px, True).horizontalAdvance(acc)
-            self._add(Item("text", x=x, y=y0 - mp * 0.46, text=acc, size=acc_px,
-                           color=self.note_color, family=self.ui_family, bold=True, align="left"))
-            x += acc_w + mp * 0.015
+            acc_sym = {"#": "♯", "b": "♭"}.get(acc, acc)
+            acc_w = self._fm(self.acc_family, acc_px, False).horizontalAdvance(acc_sym)
+            self._add(Item("text", x=x, y=y0 - mp * 0.46, text=acc_sym, size=acc_px,
+                           color=self.note_color, family=self.acc_family, bold=False, align="left"))
+            x += acc_w + mp * 0.045
         self._add(Item("text", x=x, y=y0, text=letter, size=mp, color=self.note_color,
                        family=self.ui_family, bold=True, align="left"))
         x_key_end = x + fm_key.horizontalAdvance(letter)
@@ -542,18 +567,25 @@ class _LayoutEngine:
         self._add(Item("text", x=bar_cx, y=bar_y + mp * 0.14 + cap_ts, text=den_s, size=ts_px,
                        color=self.note_color, family=self.ui_family, bold=True, align="center"))
 
-        # ---- 第二行：曲速记号 ♩ = 82（紧跟在调号/拍号正下方）
+        # ---- 第二行：曲速（紧跟在调号/拍号正下方）
+        #      数值速度画“♩ = 82”；文字速度描述（如“柔情的”“如歌的慢板”）只显示文字，不显示 ♩=
         y_tempo = y0 + mp * 1.52
-        tp_px = max(10.0, mp * 0.84)
-        tp_glyph = tp_px * 1.02
-        self._add_quarter_note(x_l, y_tempo, tp_glyph, self.note_color)
-        fm_tp = self._fm(self.ui_family, tp_px, False)
-        x_tp = x_l + tp_glyph * 1.04
-        self._add(Item("text", x=x_tp, y=y_tempo, text="=", size=tp_px, color=self.note_color,
-                       family=self.ui_family, align="left"))
-        x_tp += fm_tp.horizontalAdvance("=") + tp_px * 0.22
-        self._add(Item("text", x=x_tp, y=y_tempo, text=f"{self.score.bpm:g}", size=tp_px,
-                       color=self.note_color, family=self.ui_family, align="left"))
+        tempo_text = (getattr(self.score, "tempo_text", "") or "").strip()
+        if tempo_text:
+            tp_txt_px = max(11.5, mp * 0.96)
+            self._add(Item("text", x=x_l, y=y_tempo, text=tempo_text, size=tp_txt_px,
+                           color=self.note_color, family=self.ui_family, align="left"))
+        else:
+            tp_px = max(10.0, mp * 0.84)
+            tp_glyph = tp_px * 1.02
+            self._add_quarter_note(x_l, y_tempo, tp_glyph, self.note_color)
+            fm_tp = self._fm(self.ui_family, tp_px, False)
+            x_tp = x_l + tp_glyph * 1.04
+            self._add(Item("text", x=x_tp, y=y_tempo, text="=", size=tp_px, color=self.note_color,
+                           family=self.ui_family, align="left"))
+            x_tp += fm_tp.horizontalAdvance("=") + tp_px * 0.22
+            self._add(Item("text", x=x_tp, y=y_tempo, text=f"{self.score.bpm:g}", size=tp_px,
+                           color=self.note_color, family=self.ui_family, align="left"))
 
         # ---- 作者：与调号/拍号同一行，右上右对齐，多行（“【清】曹雪芹 / 刘雪庵”）
         y_author_end = y0
@@ -599,6 +631,7 @@ class _LayoutEngine:
                     e["content_w"] = e["ink_w"]
                     e["digit_area_w"] = e["ink_w"]
                     e["grace_w"] = 0.0
+                    e["post_grace_w"] = 0.0
                     e["tones"] = []
                     e["n_rows"] = max(1, int(last_rows))
                     e["dur_r"] = 1.0
@@ -615,6 +648,7 @@ class _LayoutEngine:
                     e["content_w"] = 0.0
                     e["digit_area_w"] = 0.0
                     e["grace_w"] = 0.0
+                    e["post_grace_w"] = 0.0
                     e["tones"] = []
                     d = float(sym.dur) if sym.dur and sym.dur > 0 else 1.0
                     fd = 0
@@ -643,43 +677,75 @@ class _LayoutEngine:
                     _srcs = getattr(sym, "tone_src", None) or []
                     _tg_all = getattr(sym, "tone_glyph", None) or {}
                     for i, p in enumerate(sym.pitches):
-                        acc_w = 0.0 if o.accidental_float else self._acc_w.get(p.acc, 0.0)
+                        # 升降号一律采用左上角浮标，零宽度：不占用间距与音符空间
+                        acc_w = 0.0
                         dw = self._dw.get(str(p.digit), self._dw["0"])
-                        _is_prim = bool(_pg >= 0 and i < len(_srcs)
-                                        and any(int(g) == _pg for g, _n in (_srcs[i] or [])))
+                        _is_prim = False
+                        if _pg >= 0 and i < len(_srcs):
+                            for _g_p, _n_p in (_srcs[i] or []):
+                                try:
+                                    if int(_g_p) != _pg:
+                                        continue
+                                    _nt_p = self.score.tracks[int(_g_p)].notes[int(_n_p)]
+                                    # 主声部“在本列真正新起音”的音占主旋律行；主声部在此前起音、一直延续的
+                                    # 隐藏音也归属主旋律行（用于在本行画增时线 —）；
+                                    # 主声部延续音被其他声部同音重新起音合并时，归入伴奏行，不占旋律行。
+                                    if i in _hid:
+                                        _is_prim = True
+                                        break
+                                    if (not getattr(_nt_p, "grace", False) and _nt_p.dur > 0
+                                            and _nt_p.start == sym.start):
+                                        _is_prim = True
+                                        break
+                                except Exception:
+                                    continue
+                        _owner_g = None
+                        if i < len(_srcs) and _srcs[i]:
+                            try:
+                                _owner_g = int(_srcs[i][0][0])
+                            except Exception:
+                                _owner_g = None
                         _tg_i = _tg_all.get(i)
                         tones.append({"pitch": p, "digit": str(p.digit), "acc": p.acc, "acc_w": acc_w,
                                       "dw": dw, "level": n - 1 - i, "hidden": i in _hid,
-                                      "primary": _is_prim, "src": list(_srcs[i]) if i < len(_srcs) else [],
+                                      "primary": _is_prim, "track": _owner_g,
+                                      "src": list(_srcs[i]) if i < len(_srcs) else [],
                                       "ul": (int(_tg_i[0]) if _tg_i else None),
                                       "dot": (bool(_tg_i[1]) if _tg_i else None)})
                 content_w = max((t["acc_w"] + t["dw"]) for t in tones)
                 digit_area_w = max(t["dw"] for t in tones)
-                # 浮标式升降号：写在音符左上方、优先落在间距里；间距过窄时略撑开墨迹宽
-                acc_overhang = 0.0
-                if o.accidental_float:
-                    for t in tones:
-                        if t["acc"]:
-                            acc_overhang = max(acc_overhang, max(0.0, self._acc_fw.get(t["acc"], 0.0) - 0.10 * S))
-                if acc_overhang > 0:
-                    content_w = max(content_w, digit_area_w + 2.0 * acc_overhang + 0.02 * S)
                 _gv_sym = getattr(sym, "glyph_dur", None)
-                d = float(_gv_sym if _gv_sym is not None else (sym.dur if sym.dur and sym.dur > 0 else 1.0))
+                _merged_col = int(getattr(sym, "primary_idx", -1)) >= 0
+                # 单轨合并：一列只是“时间网格”的一格（下一起音到来前的时值），横向间距必须按这格的真实拍长计算；
+                # glyph_dur 是该列主声部音符自身（可能被伴奏截短）的记谱符形时值，只用于减时线/附点，
+                # 不能再参与间距计算（否则四分音符会被按 1 拍、八分伴奏按 0.5 拍重复计权，时值间距失真）。
+                if _merged_col:
+                    d = float(sym.dur if sym.dur and sym.dur > 0 else 1.0)
+                else:
+                    d = float(_gv_sym if _gv_sym is not None else (sym.dur if sym.dur and sym.dur > 0 else 1.0))
                 fd = 0
                 j = idx + 1
                 while j < nsym and syms[j].kind == "dash":
                     fd += 1
                     j += 1
-                if sym.aug_dot and fd > 0 and d - fd < d / 1.5:
+                if sym.aug_dot and fd > 0 and d - fd < Fraction(3, 2):
                     fd = 0
                 d = max(0.0625, d - fd)
-                base_d = (d / 1.5) if sym.aug_dot else d
-                grace_w = (len(sym.graces) * S * 0.46 + S * 0.12) if (sym.kind == "note" and sym.graces) else 0.0
-                e["ink_w"] = content_w + grace_w
+                base_d = d if _merged_col else ((d / 1.5) if sym.aug_dot else d)
+                _allg = list(sym.graces) if (sym.kind == "note" and sym.graces) else []
+                _pre_g = [g for g in _allg if not getattr(g, "after", False)]
+                _post_g = [g for g in _allg if getattr(g, "after", False)]
+                grace_w = (len(_pre_g) * S * 0.46 + S * 0.12) if _pre_g else 0.0
+                post_grace_w = (len(_post_g) * S * 0.46 + S * 0.10) if _post_g else 0.0
+                # 附点紧跟前音：把附点宽度计入本列 ink_w（数字仍按数字中心对齐），
+                # 这样附点与自己的数字只隔很小的空隙，而下一列从附点之后才开始留间距。
+                dot_w = (self._dot_gap_px() + 2.0 * self.dot_r) if sym.aug_dot else 0.0
+                e["ink_w"] = grace_w + content_w + dot_w + post_grace_w
                 e["cx_off"] = grace_w + content_w / 2.0
                 e["content_w"] = content_w
                 e["digit_area_w"] = digit_area_w
                 e["grace_w"] = grace_w
+                e["post_grace_w"] = post_grace_w
                 e["tones"] = tones
                 e["tgroup"] = int(getattr(sym, "tuplet_group", 0) or 0)
                 e["dur_r"] = max(0.02, d / float(self.std_q))
@@ -705,6 +771,32 @@ class _LayoutEngine:
                     "lead_min": _lead_min, "trail_min": _trail_min,
                     "mode": "reference", "shaped": False}
 
+    def _track_polyphony(self, g: int) -> int:
+        """音轨 g 的最大同时发声音符数（复音/和弦深度；跨音轨不合并计算），供单轨合并分配固定声部行。"""
+        try:
+            tr = self.score.tracks[int(g)]
+        except Exception:
+            return 1
+        evs: list[tuple] = []
+        for nt in (getattr(tr, "notes", None) or []):
+            try:
+                if getattr(nt, "grace", False) or nt.dur is None or nt.dur <= 0:
+                    continue
+                evs.append((nt.start, 1))
+                evs.append((nt.end, -1))
+            except Exception:
+                continue
+        if not evs:
+            return 1
+        # 同一时刻先处理结束（-1）再处理开始（+1）：前音到后音无缝衔接不算同时发声
+        evs.sort(key=lambda e: (e[0], e[1]))
+        cur = best = 0
+        for _t, d in evs:
+            cur += d
+            if cur > best:
+                best = cur
+        return max(1, best)
+
     def _assign_vertical_shifts(self, system: list[dict]):
         """为每个音符列内的各音分配竖向行位（可含半行等小数行），保证接续延音的音保持上一列的
         精确行高（延音弧线全部水平连到同音），新进入的非延音音（如旋律音）插在相邻延音和弦音之间：
@@ -720,17 +812,25 @@ class _LayoutEngine:
                 tones = e.get("tones") or []
                 n = len(tones)
                 if int(getattr(sym, "primary_idx", -1)) >= 0:
-                    # 单轨合并：主声部（第一所选音轨）固定在最上行（保持旋律行连续），
-                    # 其余声部的音按音高从高到低叠在主声部下方，不再随和弦延续上下漂移。
-                    prim = [i for i, t in enumerate(tones) if t.get("primary")]
-                    other = [i for i, t in enumerate(tones) if not t.get("primary")]
-                    prim.sort(key=lambda i: -tones[i].get("pitch").midi)
-                    other.sort(key=lambda i: -tones[i].get("pitch").midi)
+                    # 单轨合并：每条音轨固定占自己的声部行（按所选音轨顺序自上而下；复音轨的和弦音
+                    # 在本轨占用的一段行内按音高从高到低排列）。各声部行不随音高交叉而互换，
+                    # 保证每一轨的时值、增时线与减时线都能在自己的行里完整读取。
+                    _groups: dict[int, list[int]] = {}
+                    for i, t in enumerate(tones):
+                        _tg_g = t.get("track")
+                        if _tg_g is None:
+                            _s0 = t.get("src") or []
+                            try:
+                                _tg_g = int(_s0[0][0]) if _s0 else -1
+                            except Exception:
+                                _tg_g = -1
+                        _groups.setdefault(int(_tg_g), []).append(i)
                     levels = [0.0] * n
-                    for k, i in enumerate(prim):
-                        levels[i] = float(k)
-                    for k, i in enumerate(other):
-                        levels[i] = float(len(prim) + k)
+                    for _tg_g, _idxs in _groups.items():
+                        _idxs.sort(key=lambda i: -tones[i].get("pitch").midi)
+                        _b0 = float(self._voice_lane_base.get(int(_tg_g), 0.0))
+                        for k, i in enumerate(_idxs):
+                            levels[i] = _b0 + float(k)
                     for t, lv in zip(tones, levels):
                         t["vlevel"] = float(lv)
                     e["vlevel_list"] = [float(x) for x in levels]
@@ -798,6 +898,7 @@ class _LayoutEngine:
         has_accent = False
         has_fermata = False
         has_breath = False
+        has_ornament = False
         verse_counts: dict[int, int] = {}
         for me in measures_entries:
             for e in me["entries"]:
@@ -808,10 +909,19 @@ class _LayoutEngine:
                     has_fermata = True
                 if getattr(sym, "breath", False):
                     has_breath = True
+                if getattr(sym, "ornaments", None):
+                    has_ornament = True
                 if getattr(sym, "tuplet_group", 0):
                     has_tuplet = True
                 if sym.kind != "blank":
-                    rows_ul = max(rows_ul, min(sym.underlines, 4))
+                    _ul_row = min(sym.underlines, 4)
+                    for _t_ul in (e.get("tones") or []):
+                        if _t_ul.get("hidden"):
+                            continue
+                        _uv = _t_ul.get("ul")
+                        if _uv is not None:
+                            _ul_row = max(_ul_row, min(int(_uv), 4))
+                    rows_ul = max(rows_ul, _ul_row)
                 if sym.kind == "note":
                     for p in sym.pitches:
                         rows_up = max(rows_up, min(max(0, p.octave), 4))
@@ -899,6 +1009,7 @@ class _LayoutEngine:
                     lyric_verse_counts=verse_counts,
                     has_tie=has_tie, has_grace=has_grace,
                     has_accent=has_accent, has_fermata=has_fermata, has_breath=has_breath,
+                    has_ornament=has_ornament,
                     has_tuplet=has_tuplet, has_lyric=has_lyric)
 
     def _vertical_metrics(self, lm: dict) -> dict:
@@ -922,15 +1033,17 @@ class _LayoutEngine:
         row_down_px = float(lm.get("row_down_px", chord_depth * chord_step) or 0.0)
         top_ext = self.cap_h + (dot_up_ext + 0.02 * S if rows_up else 0.0) + row_up_px
         if lm.get("has_grace"):
-            top_ext = max(top_ext, 1.36 * S)   # 给主音左上方的倚音（小音符）留出空间
+            top_ext = max(top_ext, 1.52 * S)   # 给主音左上/右上方的倚音（小音符）留出空间
         if lm.get("has_tuplet"):
             top_ext += 1.06 * S                # 连音弧线（弧度加大、数字居中穿弧）标在音符/八度点上方
         if lm.get("has_accent"):
-            top_ext += 0.42 * S
+            top_ext += 0.46 * S
+        if lm.get("has_ornament"):
+            top_ext += 0.72 * S                # 装饰音（波音/颤音/回音/滑音）标在音符上方
         if lm.get("has_fermata"):
             top_ext += 0.72 * S
         if lm.get("has_breath"):
-            top_ext += 0.08 * S
+            top_ext += 0.10 * S
         # 小节级专业记号（反复房子/力度/渐变/转调/速度）画在行上方，需要额外留白
         mark_extra = 0.0
         if self._has_score_marks:
@@ -942,20 +1055,66 @@ class _LayoutEngine:
         tie_space = 0.58 * S if lm["has_tie"] else 0.0
         above = top_ext + tie_space + mark_extra + 0.05 * S
         below_tone = ul_block + dot_down_tail
-        lyric_px = max(11.0, S * 0.66)
-        lyric_row_step = lyric_px * 1.28
+        # v2.7.4：按参考谱放大歌词字号（中文视觉高度≈数字字高）、拉开与减时线/小节线的距离，
+        # 多段歌词行距也相应放宽；小节线底部统一留出 0.50S，与歌词首行之间保持清晰空隙。
+        lyric_px = max(12.0, S * 0.80)
+        lyric_row_step = lyric_px * 1.42
         lyr_rows = max(1, int(lm.get("lyric_row_count", 1) or 1))
-        lyric_space = (0.28 * S + lyric_px * 0.86 + (lyr_rows - 1) * lyric_row_step + 0.24 * lyric_px) if lm.get("has_lyric") else 0.0
+        lyric_gap_top = 0.68 * S
+        lyric_space = (lyric_gap_top + lyric_px * 0.86 + (lyr_rows - 1) * lyric_row_step
+                       + 0.26 * lyric_px) if lm.get("has_lyric") else 0.0
         below = row_down_px + below_tone + lyric_space + 0.05 * S
         return dict(above=above, below=below, ul_block=ul_block, dot_up_ext=dot_up_ext,
                     dot_down_tail=dot_down_tail, chord_step=chord_step, top_ext=top_ext,
                     below_tone=below_tone, tie_space=tie_space, lyric_px=lyric_px,
+                    lyric_gap_top=lyric_gap_top,
                     lyric_space=lyric_space, chord_up=chord_up, chord_depth=chord_depth,
                     lyric_tracks=list(lm.get("lyric_tracks") or []),
                     lyric_verse_counts=dict(lm.get("lyric_verse_counts") or {}),
                     lyric_row_count=lyr_rows, lyric_row_step=lyric_row_step,
                     row_offsets=dict(lm.get("row_offsets") or {}),
                     row_up_px=row_up_px, row_down_px=row_down_px)
+
+    def _barline_extent(self, y_base: float, lm: dict, vm: dict) -> tuple[float, float]:
+        """v2.7.4 专业小节线高度：普通行约 2.2 倍字高（上下留足空间），含八度点/减时线时
+        继续包住这些记号并保留同等呼吸空隙；同一声部内统一高度。"""
+        S = self.S
+        rows_up = int(lm.get("rows_up", 0) or 0)
+        dot_up_ext = float(vm.get("dot_up_ext", 0.0) or 0.0)
+        row_up_px = float(vm.get("row_up_px", 0.0) or 0.0)
+        row_down_px = float(vm.get("row_down_px", 0.0) or 0.0)
+        top_pad = max(0.34 * S, dot_up_ext + 0.10 * S) if rows_up else 0.34 * S
+        bar_top = y_base - row_up_px - self.cap_h - top_pad
+        bar_bottom = (y_base + row_down_px + float(vm.get("below_tone", 0.0) or 0.0)
+                      + 0.50 * S)
+        return bar_top, bar_bottom
+
+    def _verse_number_marks(self) -> set:
+        """返回需要显示 “1. / 2.” 段号的 (音轨号, 段号, 起始拍) 集合：
+        仅对同一音轨拥有 2 段及以上歌词的情况，在每段第一个有歌词的音符处标注段号。"""
+        cache = getattr(self, "_verse_num_cache", None)
+        if cache is not None and cache[0] is self.score:
+            return cache[1]
+        marks: set = set()
+        for gi, tr in enumerate(self.score.tracks):
+            max_v = 0
+            for nt in tr.notes:
+                if getattr(nt, "grace", False) or nt.dur <= 0:
+                    continue
+                try:
+                    max_v = max(max_v, len(nt.all_lyrics()))
+                except Exception:
+                    max_v = max(max_v, 1)
+            if max_v < 2:
+                continue
+            for v in range(max_v):
+                starts = [nt.start for nt in tr.notes
+                          if not getattr(nt, "grace", False) and nt.dur > 0
+                          and nt.lyric_for_verse(v)]
+                if starts:
+                    marks.add((gi, v, min(starts)))
+        self._verse_num_cache = (self.score, marks)
+        return marks
 
     # ------------------------------------------------------------------ 主流程
     def run(self) -> LayoutResult:
@@ -985,6 +1144,28 @@ class _LayoutEngine:
                        size=max(13, S * 0.72), color=self.muted, family=self.ui_family, align="center"))
         self._add(Item("text", x=cx, y=cy + S * 4.6, text="支持多轨选择、单轨/多轨简谱输出、预览与系统音源播放",
                        size=max(11, S * 0.56), color=self.muted, family=self.ui_family, align="center"))
+
+    def _marks_for_sources(self, sources, attr: str) -> dict:
+        """取一组音轨（合并行）的力度/渐强记号；按音轨分别记录，避免第 2 音轨的记号跑到第一轨上方。
+        兼容旧数据：所有 Track 都没有该字段时退回 Score 上的全局字典。"""
+        tracks = getattr(self.score, "tracks", None) or []
+        any_track = any(bool(getattr(t, attr, None)) for t in tracks)
+        if not any_track:
+            return dict(getattr(self.score, attr, None) or {})
+        out: dict = {}
+        srcs = list(sources or [])
+        if not srcs and tracks:
+            srcs = [len(tracks) - 1]
+        for si in srcs:
+            if not (0 <= si < len(tracks)):
+                continue
+            tm = dict(getattr(tracks[si], attr, None) or {})
+            if si == 0:
+                for k, v in (getattr(self.score, attr, None) or {}).items():
+                    tm.setdefault(k, v)
+            for k, v in tm.items():
+                out.setdefault(k, v)
+        return out
 
     def _layout_line(self, gi: int, jline: JLine):
         o = self.o
@@ -1036,6 +1217,10 @@ class _LayoutEngine:
             for rid in ("fix_measure", "balance", "manual_stretch", "sym_edges", "fit"):
                 if rid in o.rule_order():
                     _run_width_rule(rid)
+        # v2.7.4：前奏括号在行内小节线处收尾时，为该小节首尾多留一点呼吸空间，保证右括号不贴小节线
+        _tr_src = jline.source_indices[0] if jline.source_indices else -1
+        if 0 <= _tr_src < len(self.score.tracks):
+            self._reserve_phrase_paren_room(measures_entries, self.score.tracks[_tr_src])
 
         systems = self._group_systems(measures_entries)
         line_heads: list[dict] = []
@@ -1050,7 +1235,8 @@ class _LayoutEngine:
             need = vm["above"] + vm["below"]
             if self.y + need > self._content_bottom():
                 self._new_page()
-            self._place_system(gi, system, is_last_system, si, line_heads, lm, vm)
+            self._place_system(gi, system, is_last_system, si, line_heads, lm, vm,
+                               mark_sources=list(jline.source_indices))
             group.end_page = self.page_idx
         self._draw_ties(line_heads)
 
@@ -1066,6 +1252,95 @@ class _LayoutEngine:
             if k in low:
                 return v
         return n or f"V{idx + 1}"
+
+    @staticmethod
+    def _paren_gap_protect(me: dict, key: str) -> float:
+        """前奏括号为该小节 lead/trail 预留的“不可压缩净空”像素数（key 为 'lead' 或 'trail'）。"""
+        try:
+            p = float(me.get(key + "_protect", 0.0) or 0.0)
+            g = float(me.get(key + "_gap", 0.0) or 0.0)
+        except Exception:
+            return 0.0
+        return max(0.0, min(p, g))
+
+    def _phrase_paren_clearances(self, mnum: int, is_start: bool) -> float:
+        """括号所在小节线一侧需要避开的实际占位宽度。
+        反复线在 xx 一侧还带有细线 + 两个圆点（共约 0.44S 墨迹），因此反复处给到 0.86S，
+        让括号曲线外缘与圆点之间仍有约 0.4S 的清晰呼吸空隙；普通小节线 0.24S。"""
+        S = self.S
+        if is_start:
+            rs = set(getattr(self.score, "repeat_start", None) or set())
+            return 0.86 * S if mnum in rs else 0.24 * S
+        re_map = dict(getattr(self.score, "repeat_end", None) or {})
+        return 0.86 * S if mnum in re_map else 0.24 * S
+
+    def _reserve_phrase_paren_room(self, mes: list[dict], tr: Track):
+        """v2.7.5：为每段前奏括号的起始小节与结束小节分别预留左右留白，
+        让左右括号与普通小节线、反复线（双线+圆点）、终止线之间都保持清晰的呼吸空隙；
+        既避免起点压在起始小节线上，也避免终点压线。"""
+        ranges = []
+        for rng in (getattr(tr, "paren_ranges", None) or []):
+            try:
+                rs, re = Fraction(rng[0]), Fraction(rng[1])
+            except Exception:
+                continue
+            if re > rs:
+                ranges.append((rs, re))
+        if not ranges:
+            return
+        mlen = self.score.measure_len
+        if mlen <= 0:
+            return
+        S = self.S
+        pw = max(2.2, 0.16 * S)       # 括号最大半宽（与 _draw_phrase_paren 保持一致）
+        bulge = 1.30 * pw             # 括号弧最外缘到尖端的距离
+        lead_need: dict[int, float] = {}
+        trail_need: dict[int, float] = {}
+        lead_prot: dict[int, float] = {}
+        trail_prot: dict[int, float] = {}
+        for rs, re in ranges:
+            # 起始小节：x_tip = x_first - 0.30S，最外缘 = x_tip - bulge
+            ms = int(rs // mlen) + 1
+            clear_l = self._phrase_paren_clearances(ms, True)
+            need_l = 0.30 * S + bulge + clear_l + 0.06 * S
+            lead_need[ms] = max(lead_need.get(ms, 0.0), need_l)
+            # 行宽压缩时，这部分（括号弧宽 + 距小节线净空）不参与缩放，保证括号不因压缩又贴回小节线
+            lead_prot[ms] = max(lead_prot.get(ms, 0.0), bulge + clear_l + 0.06 * S)
+            # 结束小节：若在拍点小节线处结束，属前一拍所在小节；否则属当前小节
+            if re % mlen == 0:
+                me_num = int(re // mlen)
+            else:
+                me_num = int(re // mlen) + 1
+            clear_r = self._phrase_paren_clearances(me_num, False)
+            need_t = 0.26 * S + bulge + clear_r + 0.06 * S
+            trail_need[me_num] = max(trail_need.get(me_num, 0.0), need_t)
+            trail_prot[me_num] = max(trail_prot.get(me_num, 0.0), bulge + clear_r + 0.06 * S)
+        for me in mes:
+            try:
+                mnum = int(me["measure"].number)
+            except Exception:
+                continue
+            nl = lead_need.get(mnum)
+            nt = trail_need.get(mnum)
+            if nl is None and nt is None:
+                continue
+            lead = float(me.get("lead_gap", self.pad_m) or self.pad_m)
+            trail = float(me.get("trail_gap", self.pad_m) or self.pad_m)
+            new_l = max(lead, nl) if nl is not None else lead
+            new_t = max(trail, nt) if nt is not None else trail
+            if nl is not None:
+                me["lead_protect"] = max(float(me.get("lead_protect", 0.0) or 0.0), lead_prot.get(mnum, 0.0))
+            if nt is not None:
+                me["trail_protect"] = max(float(me.get("trail_protect", 0.0) or 0.0), trail_prot.get(mnum, 0.0))
+            dl, dt = new_l - lead, new_t - trail
+            if dl <= 1e-6 and dt <= 1e-6:
+                continue
+            me["lead_gap"] = new_l
+            me["trail_gap"] = new_t
+            me["lead_min"] = max(float(me.get("lead_min", self.pad_m) or self.pad_m), new_l)
+            me["trail_min"] = max(float(me.get("trail_min", self.pad_m) or self.pad_m), new_t)
+            me["width"] = float(me.get("width", 0.0)) + dl + dt
+            me["outer_w"] = float(me.get("outer_w", me["width"])) + dl + dt
 
     def _choir_shape_measures(self, mes: list[dict]):
         """按当前排版规则为一组小节建立间距（与单行路径同一套规则，只是不进行换行）。"""
@@ -1090,6 +1365,84 @@ class _LayoutEngine:
             self._apply_manual_stretch(mes)
         self._refresh_widths(mes)
 
+    def _choir_measure_activity(self, nm: int) -> list[set[int]]:
+        """v2.7.4：按“MIDI 音轨在某小节是否有发声音符”计算显隐集合。
+
+        与音轨数据无关，只决定合唱总谱在每个系统显示哪些谱表：齐唱/单轨段只显示有音符的那一条，
+        其他轨在该时间段没有音符就不显示；从某小节起多条声部进入（如男高 I/II、男低）时，
+        该小节起自动显示多条分轨。休止符 0 不是音符事件，整小节无发声音符的音轨在该小节隐藏。
+        """
+        mlen = self.score.measure_len
+        act: list[set[int]] = [set() for _ in range(max(0, nm))]
+        if mlen <= 0 or nm <= 0:
+            return act
+        for li, jl in enumerate(self.jlines):
+            for si in (jl.source_indices or []):
+                if not (0 <= si < len(self.score.tracks)):
+                    continue
+                tr = self.score.tracks[si]
+                for nt in tr.notes:
+                    if getattr(nt, "grace", False) or nt.dur <= 0:
+                        continue
+                    st, en = nt.start, nt.end
+                    if en <= st:
+                        continue
+                    try:
+                        mi = max(0, int(st // mlen))
+                    except Exception:
+                        mi = 0
+                    while mi < nm and mi * mlen < en:
+                        if (mi + 1) * mlen > st:
+                            act[mi].add(li)
+                        mi += 1
+        # 全静音小节（所有轨都无音符）：沿用相邻有效声部集合，避免排出没有谱表的空白系统
+        eff: list[set[int]] = [set() for _ in range(nm)]
+        first_nonempty = next((set(s) for s in act if s), set())
+        prev = set(first_nonempty)
+        for mi in range(nm):
+            if act[mi]:
+                prev = set(act[mi])
+                eff[mi] = set(prev)
+            else:
+                eff[mi] = set(prev) if prev else set(first_nonempty)
+        if not any(eff) and self.jlines:
+            for mi in range(nm):
+                eff[mi] = set(range(len(self.jlines)))
+        return eff
+
+    def _group_choir_systems(self, weights: list[float], eff_active: list[set[int]],
+                             indent: float) -> list[tuple[list[int], tuple[int, ...]]]:
+        """按小节宽度 + 活跃声部集合划分合唱系统：声部集合变化处强制换行，
+        使“齐唱单轨段”和“多声部分轨段”各自从完整的新行开始（与图1 总谱一致）。"""
+        o = self.o
+        full_w = self.W - 2.0 * self.margin
+        fixed = int(o.measures_per_line or 0)
+        systems: list[tuple[list[int], tuple[int, ...]]] = []
+        cur: list[int] = []
+        cur_set: tuple[int, ...] = ()
+        cur_w = 0.0
+        for mi, w in enumerate(weights):
+            aset = tuple(sorted(eff_active[mi] if mi < len(eff_active) else set()))
+            limit = (full_w - indent) if len(aset) >= 2 else full_w
+            need_break = False
+            if cur:
+                if aset != cur_set:
+                    need_break = True
+                elif fixed > 0 and len(cur) >= fixed:
+                    need_break = True
+                elif fixed == 0 and cur_w + w > limit * 1.08 + 0.5:
+                    need_break = True
+            if need_break:
+                systems.append((cur, cur_set))
+                cur, cur_w, cur_set = [], 0.0, ()
+            if not cur:
+                cur_set = aset
+            cur.append(mi)
+            cur_w += w
+        if cur:
+            systems.append((cur, cur_set))
+        return systems
+
     def _layout_choir(self):
         o = self.o
         S = self.S
@@ -1098,12 +1451,49 @@ class _LayoutEngine:
         for li, jline in enumerate(self.jlines):
             self.groups.append(GroupInfo(name=jline.name, sources=list(jline.source_indices),
                                          start_page=self.page_idx, end_page=self.page_idx))
-        # 左侧括号 + 声部标签占用的缩进
+        # 左侧括号 + 声部标签占用的缩进（按全部音轨预估，多声部系统共用同一缩进）
         label_px = max(12, int(round(S * 0.62)))
         labels = [self._choir_voice_label(jl.name, li) for li, jl in enumerate(self.jlines)]
         lfm = self._fm(self.ui_family, label_px, True)
         max_lw = max([lfm.horizontalAdvance(t) for t in labels] or [0.0])
-        indent = max(2.15 * S, max_lw + 1.30 * S)
+
+        def _tr_of(jl):
+            si = jl.source_indices[0] if jl.source_indices else -1
+            return self.score.tracks[si] if 0 <= si < len(self.score.tracks) else None
+
+        # 每轨的（组别, 生效括号样式）：同一组连续音轨共用一个括号；样式为“不括”时不画括号
+        _def_style = str(getattr(o, "choir_bracket", "none") or "none")
+        if _def_style not in ("square", "brace", "none"):
+            _def_style = "none"
+        tinfo: list[tuple[str, str]] = []
+        for jl in self.jlines:
+            tr = _tr_of(jl)
+            st = str(getattr(tr, "bracket_style", "") or "") if tr is not None else ""
+            if st not in ("square", "brace", "none"):
+                st = _def_style
+            g = str(getattr(tr, "group", "1") or "1").strip() if tr is not None else "1"
+            tinfo.append((g or "1", st))
+
+        def _runs_for(active: list[int]) -> list[tuple[int, int, str, str]]:
+            runs: list[tuple[int, int, str, str]] = []
+            k = 0
+            while k < len(active):
+                g, st_y = tinfo[active[k]]
+                k2 = k + 1
+                while k2 < len(active) and tinfo[active[k2]] == (g, st_y):
+                    k2 += 1
+                runs.append((k, k2, g, st_y))
+                k = k2
+            return runs
+
+        # 文字组名（非纯数字）写在对应括号左侧；纯数字组名仅作内部分组，不上谱面
+        grp_px = max(11, int(round(S * 0.58)))
+        gfm = self._fm(self.ui_family, grp_px, True)
+        all_runs = _runs_for(list(range(nst)))
+        max_gw = max([gfm.horizontalAdvance(g) for _i0, _i1, g, st in all_runs
+                      if st != "none" and not g.isdigit()] or [0.0])
+        group_shift = (max_gw + 0.34 * S) if max_gw > 0 else 0.0
+        indent = group_shift + max(2.15 * S, max_lw + 1.30 * S)
         self.content_x_off = indent
         try:
             # 1) 每条音轨各自建立小节项并套用宽度规则
@@ -1118,6 +1508,9 @@ class _LayoutEngine:
                 mes = [self._measure_entries(m) for m in src_measures]
                 mes[-1]["has_final"] = True
                 self._choir_shape_measures(mes)
+                _tr_src = jline.source_indices[0] if jline.source_indices else -1
+                if 0 <= _tr_src < len(self.score.tracks):
+                    self._reserve_phrase_paren_room(mes, self.score.tracks[_tr_src])
                 all_entries.append(mes)
             if any(not x for x in all_entries):
                 return
@@ -1134,34 +1527,49 @@ class _LayoutEngine:
                     me["width"] = me.get("lead_gap", self.pad_m) + me.get("trail_gap", self.pad_m)
                     me["outer_w"] = me["width"]
                     mes.append(me)
-            # 2) 对齐小节宽度：同一小节号在所有音轨取最大固有宽度，保证小节线纵向对齐
+            # 2) 活跃声部集合（合唱总谱：MIDI 音轨在该小节是否有发声音符决定显隐；
+            #    总谱模式：固定显示全部声部，不自动显隐）与逐小节对齐宽度
+            if self.fixed_score:
+                eff_active = [set(range(nst)) for _ in range(nm)]
+            else:
+                eff_active = self._choir_measure_activity(nm)
             target_w = [0.0] * nm
-            for li in range(nst):
-                for mi in range(nm):
-                    me = all_entries[li][mi]
-                    w_out = float(me.get("outer_w", me.get("width", 0.0)))
-                    if w_out > target_w[mi]:
-                        target_w[mi] = w_out
+            for mi in range(nm):
+                act_li = sorted(eff_active[mi]) if eff_active[mi] else list(range(nst))
+                for li in act_li:
+                    if 0 <= li < nst and mi < len(all_entries[li]):
+                        me = all_entries[li][mi]
+                        w_out = float(me.get("outer_w", me.get("width", 0.0)))
+                        if w_out > target_w[mi]:
+                            target_w[mi] = w_out
+                if target_w[mi] <= 0.0:
+                    target_w[mi] = self.pad_m * 2.0 + 1.0
             for li in range(nst):
                 for mi in range(nm):
                     me = all_entries[li][mi]
                     extra = self.final_extra if me.get("has_final") else 0.0
                     self._set_measure_width(me, max(self.pad_m * 2.0 + 1.0, target_w[mi] - extra))
-            # 3) 用同一套小节宽度划分系统（所有音轨共享同一换行/小节列位置）
-            skeleton = all_entries[0]
-            for me in skeleton:
-                me["outer_w"] = me["width"] + (self.final_extra if me.get("has_final") else 0.0)
-            systems = self._group_systems(skeleton)
+                    me["outer_w"] = float(me["width"]) + extra
+            # 3) 按声部集合变化强制换行（单轨齐唱段 / 多声部分轨段自动分成不同系统）
+            weights = [0.0] * nm
+            for mi in range(nm):
+                weights[mi] = target_w[mi]
+            systems = self._group_choir_systems(weights, eff_active, indent)
             heads_by_staff: list[list[dict]] = [[] for _ in range(nst)]
-            for si, sys_skel in enumerate(systems):
-                mnums = [int(me["measure"].number) for me in sys_skel]
+            for si, (mi_list, aset) in enumerate(systems):
+                active = [li for li in aset if 0 <= li < nst]
+                if not active:
+                    active = [0]
+                is_multi = len(active) >= 2
+                self.content_x_off = indent if is_multi else 0.0
+                mnums = [mi + 1 for mi in mi_list]
                 mset = set(mnums)
                 is_last = (si == len(systems) - 1)
                 staff_entries: list[list[dict]] = []
                 staff_lm: list[dict] = []
                 staff_vm: list[dict] = []
                 staff_need: list[float] = []
-                for li in range(nst):
+                for li in active:
                     ents = [me for me in all_entries[li] if int(me["measure"].number) in mset]
                     self._assign_vertical_shifts(ents)
                     lm = self._line_metrics(ents)
@@ -1170,9 +1578,10 @@ class _LayoutEngine:
                     staff_lm.append(lm)
                     staff_vm.append(vm)
                     staff_need.append(float(vm["above"]) + float(vm["below"]))
-                gap_staff = S * 0.62
+                k_act = len(active)
+                gap_staff = S * 0.68
                 bottom_after = S * (0.62 + 0.85 * max(0.0, self.line_spacing))
-                total_h = sum(staff_need) + gap_staff * max(0, nst - 1) + bottom_after
+                total_h = sum(staff_need) + gap_staff * max(0, k_act - 1) + bottom_after
                 _page_top = float(getattr(self, "_page_content_top", self.margin_top))
                 if self.y + total_h > self._content_bottom() and self.y > _page_top + 1.0:
                     self._new_page()
@@ -1180,44 +1589,55 @@ class _LayoutEngine:
                         grp.end_page = max(grp.end_page, self.page_idx)
                 cur_top = self.y
                 bounds: list[tuple[float, float]] = []
-                for li in range(nst):
-                    ents = staff_entries[li]
-                    lm = staff_lm[li]
-                    vm = staff_vm[li]
+                for j, li in enumerate(active):
+                    ents = staff_entries[j]
+                    lm = staff_lm[j]
+                    vm = staff_vm[j]
                     self.y = cur_top
                     heads: list[dict] = []
-                    self._place_system(li, ents, is_last, si, heads, lm, vm,
-                                       draw_numbers=(li == 0),
-                                       record_handles=(li == 0),
-                                       draw_global_marks=(li == 0))
+                    self._place_system(li, ents, is_last, si, heads,
+                                       lm, vm,
+                                       draw_numbers=(j == 0),
+                                       record_handles=(j == 0),
+                                       draw_global_marks=(j == 0),
+                                       mark_sources=list(self.jlines[li].source_indices))
                     heads_by_staff[li].extend(heads)
                     y_base_i = cur_top + float(vm["above"])
-                    rows_up_i = lm.get("rows_up", 0)
-                    bar_top_i = (y_base_i - float(vm.get("row_up_px", 0.0) or 0.0) - self.cap_h
-                                 - (vm.get("dot_up_ext", 0.0) + 0.02 * S if rows_up_i else 0.03 * S))
-                    bar_bottom_i = (y_base_i + float(vm.get("row_down_px", 0.0) or 0.0)
-                                    + float(vm.get("below_tone", 0.0)) + 0.02 * S)
+                    bar_top_i, bar_bottom_i = self._barline_extent(y_base_i, lm, vm)
                     bounds.append((bar_top_i, bar_bottom_i))
-                    # 声部标签（位于总括号右侧、本声部音符左侧，垂直居中）
-                    lbl = labels[li]
-                    y_lbl = (bar_top_i + bar_bottom_i) / 2.0 + label_px * 0.34
-                    x_lbl = self.margin + indent - 0.42 * S
-                    self._add(Item("text", x=x_lbl, y=y_lbl, text=lbl, size=label_px,
-                                   color=self.note_color, family=self.ui_family, bold=True, align="right"))
-                    cur_top += staff_need[li] + gap_staff
-                # 左侧连括号（把本系统所有声部括在一起）
-                if bounds:
-                    bx = self.margin + 0.08 * S
-                    y_top_b = bounds[0][0]
-                    y_bot_b = bounds[-1][1]
-                    bw = max(2.0, 0.095 * S)
-                    arm = max(0.28 * S, label_px * 0.42)
-                    self._add(Item("line", x=bx, y=y_top_b, x2=bx, y2=y_bot_b,
-                                   width=bw, color=self.note_color, cap="flat"))
-                    self._add(Item("line", x=bx, y=y_top_b, x2=bx + arm, y2=y_top_b,
-                                   width=bw, color=self.note_color, cap="flat"))
-                    self._add(Item("line", x=bx, y=y_bot_b, x2=bx + arm, y2=y_bot_b,
-                                   width=bw, color=self.note_color, cap="flat"))
+                    if is_multi:
+                        # 声部标签（位于总括号右侧、本声部音符左侧，垂直居中）
+                        lbl = labels[li]
+                        y_lbl = (bar_top_i + bar_bottom_i) / 2.0 + label_px * 0.34
+                        x_lbl = self.margin + indent - 0.42 * S
+                        self._add(Item("text", x=x_lbl, y=y_lbl, text=lbl, size=label_px,
+                                       color=self.note_color, family=self.ui_family, bold=True, align="right"))
+                    cur_top += staff_need[j] + gap_staff
+                # 单声部系统（齐唱/前奏等）：按普通单行简谱显示，不画系统括号、贯穿竖线与声部标签
+                if is_multi and bounds:
+                    bg_runs = _runs_for(active)
+                    bx = self.margin + 0.03 * S + group_shift
+                    w_sq = max(2.6, 0.145 * S)
+                    arm_sq = max(0.49 * S, w_sq + 0.33 * S, label_px * 0.66)
+                    arm_br = max(0.56 * S, label_px * 0.78)
+                    styles = [st for (_i0, _i1, _g, st) in bg_runs if st != "none"]
+                    drawn_arms = [arm_sq if st == "square" else arm_br for st in styles]
+                    line_arm = max(drawn_arms) if drawn_arms else arm_br
+                    x_line = bx + line_arm + max(1.0, 0.075 * S)
+                    x_spine_l = x_line - (w_sq + 0.15 * S)   # 方括号/花括号竖脊左缘共用基线
+                    for (_i0, _i1, _g, _st) in bg_runs:
+                        y_top_b = bounds[_i0][0]
+                        y_bot_b = bounds[_i1 - 1][1]
+                        if _st != "none":
+                            self._draw_choir_bracket(x_line, y_top_b, y_bot_b, S, label_px, style=_st)
+                        if not _g.isdigit():
+                            y_g = (y_top_b + y_bot_b) / 2.0 + grp_px * 0.34
+                            self._add(Item("text", x=x_spine_l - 0.29 * S, y=y_g, text=_g, size=grp_px,
+                                           color=self.note_color, family=self.ui_family, bold=True,
+                                           align="right"))
+                    # 每行（系统）左侧一条贯穿全行的细竖线，连通本系统内所有活跃声部/组
+                    self._add_path([("M", x_line, bounds[0][0]), ("L", x_line, bounds[-1][1])],
+                                   width=max(1.0, 0.040 * S), cap="butt")
                 self.y = cur_top - gap_staff + bottom_after
                 for grp in self.groups:
                     grp.end_page = self.page_idx
@@ -1265,6 +1685,10 @@ class _LayoutEngine:
             ents = me["entries"]
             return (me.get("lead_gap", self.pad_m) + sum(e["ink_w"] for e in ents)
                     + sum(e.get("gap_before", 0.0) for e in ents) + me.get("trail_gap", self.pad_m))
+
+    def _dot_gap_px(self) -> float:
+        """附点圆左缘到前音数字（或减时线）右缘的空隙：紧贴前音。"""
+        return self.S * 0.055
 
     def _refresh_widths(self, measures_entries: list[dict]):
         for me in measures_entries:
@@ -1523,10 +1947,241 @@ class _LayoutEngine:
 
 # removed
 
+    # ------------------------------------------------------------------ 专业矢量记号
+    def _add_path(self, cmds: list, width: float = 1.4, fill: bool = False, cap: str = "round"):
+        self._add(Item("path", path=cmds, width=max(0.6, float(width)), fill=bool(fill),
+                       color=self.note_color, cap=cap))
+
+    def _draw_choir_bracket(self, x_line: float, y_top: float, y_bot: float, S: float, label_px: float,
+                            style: str | None = None):
+        """雕刻风系统括号（v2.7.3 专业总谱样张）：中括号（方括号）或花括号（大括号），均为填充矢量路径。
+        两者共用同一竖脊基线（x_line 左侧，方括号粗竖脊与花括号饱满主体上下对齐）：
+        方括号：粗竖脊贴近系统竖线，上下长燕尾越过竖线收成细尖，外缘平缓外扬、内缘弧线收锋；
+        花括号：修长书法大括号，上下端收尖并搭在系统竖线上，中部收成左向尖角，上下对称。"""
+        style = str(style or getattr(self.o, "choir_bracket", "none") or "none")
+        if style not in ("square", "brace"):
+            return
+        H = y_bot - y_top
+        if H <= 1e-3:
+            return
+        w_sp = max(2.6, 0.145 * S)
+        x_spine_l = x_line - (w_sp + 0.15 * S)   # 与 _place_choir 中组别文字基线一致
+        if style == "brace":
+            # 书法感花括号：上/下两段完全对称的三次贝塞尔中心线（尖端外卷 → 竖脊 → 中部左向尖角），
+            # 沿中心线法向按弧长做粗细渐变（尖端极细、竖脊饱满、尖角前加粗再收尖），填充成平滑曲线轮廓。
+            mid = (y_top + y_bot) / 2.0
+            x_tip = x_line + 0.016 * S                  # 上下尖端搭到系统竖线上，与竖线融为一体
+            x_cusp = x_spine_l - 0.108 * S              # 中部尖角比方括号竖脊左缘再探出约 0.11S
+            arm = max(1.0, x_tip - x_cusp)              # 全宽约 0.42S，比旧版 0.56S 更修长紧凑
+            x_stem = x_spine_l + 0.60 * w_sp            # 花括号主体略偏右，与上方方括号竖脊中轴对齐
+            hw_stem = max(1.35, 0.077 * S)
+            h1 = min(H * 0.19, 0.58 * S)
+            h2 = min(H * 0.31, 1.00 * S)
+            if h1 + h2 > H * 0.47:
+                sc = (H * 0.47) / max(h1 + h2, 1e-6)
+                h1 *= sc
+                h2 *= sc
+
+            def _cubic(p0, c1, c2, p3, n):
+                pts = []
+                for k in range(n + 1):
+                    t = k / n
+                    u = 1.0 - t
+                    pts.append((u * u * u * p0[0] + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t * t * t * p3[0],
+                                u * u * u * p0[1] + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t * t * t * p3[1]))
+                return pts
+
+            # 第一段：顶部尖端 → 竖脊上端（两段贝塞尔拼出“先外扬再内收”的流畅弯钩）
+            seg1 = _cubic((x_tip, y_top),
+                          (x_tip - 0.26 * arm, y_top - 0.004 * H),
+                          (x_stem + 0.24 * arm, y_top + 0.012 * H),
+                          (x_stem + 0.045 * arm, y_top + h1 * 0.46), 34)
+            seg1b = _cubic((x_stem + 0.045 * arm, y_top + h1 * 0.46),
+                           (x_stem + 0.008 * arm, y_top + h1 * 0.66),
+                           (x_stem, y_top + h1 * 0.84),
+                           (x_stem, y_top + h1), 22)
+            seg2 = [(x_stem, y_top + h1 + (mid - h2 - (y_top + h1)) * k / 10.0) for k in range(1, 11)]
+            # 第三段：竖脊下端 → 中部尖角（先竖直下行再向左收锋）
+            seg3 = _cubic((x_stem, mid - h2),
+                          (x_stem, mid - h2 * 0.46),
+                          (x_stem - (x_stem - x_cusp) * 0.44, mid - 0.030 * H),
+                          (x_cusp, mid), 42)
+            center = seg1 + seg1b + seg2 + seg3
+            # 累计弧长
+            arc = [0.0]
+            for k in range(1, len(center)):
+                arc.append(arc[-1] + math.hypot(center[k][0] - center[k - 1][0],
+                                                center[k][1] - center[k - 1][1]))
+            total_len = max(arc[-1], 1e-6)
+            s_hook = min(0.99, (arc[len(seg1) + len(seg1b) - 1]) / total_len)   # 弯钩结束处
+            s_stem = min(0.995, (arc[len(seg1) + len(seg1b) + len(seg2) - 1]) / total_len)  # 竖脊结束处
+            edge_l: list[tuple[float, float]] = []
+            edge_r: list[tuple[float, float]] = []
+            nc = len(center)
+
+            def _ss(u: float) -> float:
+                u = max(0.0, min(1.0, u))
+                return u * u * (3.0 - 2.0 * u)
+
+            for k, (cx, cy) in enumerate(center):
+                if k == 0:
+                    tx, ty = center[1][0] - cx, center[1][1] - cy
+                elif k == nc - 1:
+                    tx, ty = cx - center[k - 1][0], cy - center[k - 1][1]
+                else:
+                    tx, ty = center[k + 1][0] - center[k - 1][0], center[k + 1][1] - center[k - 1][1]
+                tl = math.hypot(tx, ty) or 1.0
+                nx, ny = -ty / tl, tx / tl
+                s = arc[k] / total_len
+                if k == nc - 1:
+                    hw = 0.0
+                elif s <= s_hook:
+                    u = s / max(s_hook, 1e-6)
+                    hw = hw_stem * (0.035 + 0.965 * (u ** 1.55))
+                elif s <= s_stem:
+                    u = (s - s_hook) / max(s_stem - s_hook, 1e-6)
+                    hw = hw_stem * (1.0 + 0.045 * math.sin(math.pi * u))
+                else:
+                    u = (s - s_stem) / max(1.0 - s_stem, 1e-6)
+                    # 尖角前略加粗成书法顿笔，再顺滑收尖
+                    hw = hw_stem * ((1.0 + 0.22 * math.sin(math.pi * min(1.0, u * 1.12))) * (1.0 - _ss((u - 0.18) / 0.82)))
+                edge_l.append((cx + nx * hw, cy + ny * hw))
+                edge_r.append((cx - nx * hw, cy - ny * hw))
+
+            def _mirror(pt):
+                return pt[0], 2.0 * mid - pt[1]
+
+            poly = list(edge_r)                               # 上半右轮廓：顶 → 尖角
+            poly += [_mirror(p) for p in reversed(edge_r)]    # 下半右轮廓：尖角 → 底
+            poly += [_mirror(p) for p in edge_l]              # 下半左轮廓：底 → 尖角
+            poly += list(reversed(edge_l))                    # 上半左轮廓：尖角 → 顶
+            cmds = [("M", poly[0][0], poly[0][1])]
+            cmds += [("L", px_, py_) for px_, py_ in poly[1:]]
+            cmds.append(("Z",))
+            self._add_path(cmds, fill=True)
+            return
+        # 中括号（方括号）：粗竖脊贴近系统竖线，上下长燕尾越过竖线收成细尖；
+        # 外缘平缓外扬（微拱）、内缘弧线收锋，外角与内折角都保持利落尖角（不圆润）。
+        arm = max(0.49 * S, w_sp + 0.33 * S, label_px * 0.66)
+        xL = x_spine_l
+        xR = x_spine_l + w_sp
+        xTip = xL + arm
+        # 燕尾从尖端到内折角的竖向高度约 0.31S（随括号总高自适应收窄）
+        hk = max(0.31 * S, min(0.068 * H, 0.46 * S))
+        hk = min(hk, H * 0.20)
+        over = min(0.10 * S, hk * 0.34)                # 尖端越过系统线起止点的小段，与样张一致
+        out_drop = min(0.11 * S, H * 0.12)             # 竖脊外角相对顶/底边内收
+        y_tip_t = y_top - over
+        y_tip_b = y_bot + over
+        y_in_t = y_tip_t + hk                          # 竖脊右缘上端（内折角）
+        y_in_b = y_tip_b - hk                          # 竖脊右缘下端
+        y_out_t = y_top + out_drop                     # 竖脊左缘上端（外角）
+        y_out_b = y_bot - out_drop
+        c_in_x = xR + 0.31 * (xTip - xR)               # 内缘二次曲线控制点：先陡后缓收向尖端
+        c_out_x = xL + 0.42 * (xTip - xL)              # 外缘二次曲线控制点：平缓外扬
+        bow = min(0.10 * S, (y_out_t - y_tip_t) * 0.18)
+        self._add_path([
+            ("M", xTip, y_tip_t),
+            ("Q", c_in_x, y_tip_t + 0.50 * hk, xR, y_in_t),
+            ("L", xR, y_in_b),
+            ("Q", c_in_x, y_tip_b - 0.50 * hk, xTip, y_tip_b),
+            ("Q", c_out_x, (y_out_b + y_tip_b) * 0.5 - bow, xL, y_out_b),
+            ("L", xL, y_out_t),
+            ("Q", c_out_x, (y_out_t + y_tip_t) * 0.5 + bow, xTip, y_tip_t),
+            ("Z",),
+        ], fill=True)
+        # 不再在括号内部画细竖线：整行共用的贯穿竖线由 _place_choir 统一绘制
+
+    def _arrow_head(self, tipx: float, tipy: float, fromx: float, fromy: float, S: float):
+        dx, dy = tipx - fromx, tipy - fromy
+        L = math.hypot(dx, dy) or 1.0
+        ux, uy = dx / L, dy / L
+        px, py = -uy, ux
+        wing = 0.16 * S
+        half = 0.085 * S
+        lw = max(1.35, 0.055 * S)
+        for sgn in (1.0, -1.0):
+            wx = tipx - ux * wing + sgn * px * half
+            wy = tipy - uy * wing + sgn * py * half
+            self._add_path([("M", tipx, tipy), ("L", wx, wy)], width=lw)
+
+    def _draw_ornament(self, oid: str, ox: float, oy: float, S: float):
+        """在 (ox, oy) 上方居中绘制专业装饰音矢量记号。"""
+        lw = max(1.5, 0.058 * S)
+
+        def P(dx: float, dy: float) -> tuple[float, float]:
+            return ox + dx * S, oy + dy * S
+
+        if oid in ("slide_up", "slide_down"):
+            sgn = -1.0 if oid == "slide_up" else 1.0
+            x0, y0 = P(-0.34, -sgn * 0.12)
+            c1x, c1y = P(-0.18, -sgn * 0.11)
+            c2x, c2y = P(0.04, -sgn * 0.05)
+            x3, y3 = P(0.36, sgn * 0.14)
+            self._add_path([("M", x0, y0), ("C", c1x, c1y, c2x, c2y, x3, y3)], width=lw)
+            self._arrow_head(x3, y3, c2x, c2y, S)
+        elif oid in ("mordent", "mordent_lower"):
+            pts = [(-0.28, 0.06), (-0.14, -0.13), (0.0, 0.06), (0.14, -0.13), (0.28, 0.06)]
+            cmds = [("M",) + P(*pts[0])]
+            cmds += [("L",) + P(*pt) for pt in pts[1:]]
+            if oid == "mordent_lower":
+                cmds += [("M",) + P(0.0, -0.02), ("L",) + P(0.0, 0.21)]
+            self._add_path(cmds, width=lw)
+        elif oid == "mordent_double":
+            xs = [-0.38 + 0.095 * i for i in range(9)]
+            cmds = [("M", ox + xs[0] * S, oy + 0.06 * S)]
+            for i, xx in enumerate(xs[1:], 1):
+                yy = -0.13 if i % 2 == 1 else 0.06
+                cmds.append(("L", ox + xx * S, oy + yy * S))
+            self._add_path(cmds, width=lw)
+        elif oid in ("trill", "trill_long"):
+            tr_px = max(10.5, S * 0.60)
+            fam = "Times New Roman"
+            if oid == "trill_long":
+                self._add(Item("text", x=ox - 0.26 * S, y=oy + 0.20 * S, text="tr", size=tr_px,
+                               color=self.note_color, family=fam, italic=True, bold=False, align="center"))
+                x0, x1 = ox + 0.01 * S, ox + 0.62 * S
+                yw = oy + 0.07 * S
+                amp = 0.055 * S
+                n = 8
+                step = (x1 - x0) / n
+                cmds = [("M", x0, yw)]
+                for k in range(n):
+                    cpx = x0 + step * (k + 0.5)
+                    cpy = yw - amp if k % 2 == 0 else yw + amp
+                    cmds.append(("Q", cpx, cpy, x0 + step * (k + 1), yw))
+                self._add_path(cmds, width=max(1.3, 0.050 * S))
+            else:
+                self._add(Item("text", x=ox, y=oy + 0.20 * S, text="tr", size=tr_px,
+                               color=self.note_color, family=fam, italic=True, bold=False, align="center"))
+        elif oid in ("turn", "turn_inv"):
+            sy = -1.0 if oid == "turn_inv" else 1.0
+            p0 = P(-0.34, 0.02 * sy)
+            c1 = P(-0.30, -0.16 * sy)
+            c2 = P(-0.10, -0.17 * sy)
+            p1 = P(-0.02, -0.02 * sy)
+            c3 = P(0.05, 0.12 * sy)
+            c4 = P(0.25, 0.15 * sy)
+            p2 = P(0.34, -0.02 * sy)
+            self._add_path([("M", p0[0], p0[1]),
+                            ("C", c1[0], c1[1], c2[0], c2[1], p1[0], p1[1]),
+                            ("C", c3[0], c3[1], c4[0], c4[1], p2[0], p2[1])], width=lw)
+
+    def _draw_breath_mark(self, x: float, y: float, S: float):
+        """专业换气记号：右上方小型逗号状实心矢量记号。"""
+        self._add_path([
+            ("M", x + 0.065 * S, y - 0.10 * S),
+            ("C", x + 0.130 * S, y - 0.02 * S, x + 0.085 * S, y + 0.13 * S, x - 0.015 * S, y + 0.30 * S),
+            ("C", x - 0.045 * S, y + 0.15 * S, x - 0.100 * S, y + 0.03 * S, x - 0.085 * S, y - 0.06 * S),
+            ("C", x - 0.075 * S, y - 0.155 * S, x + 0.010 * S, y - 0.17 * S, x + 0.065 * S, y - 0.10 * S),
+            ("Z",),
+        ], fill=True)
+
     def _place_system(self, gi: int, system: list[dict], is_last_system: bool, sys_index: int,
                       line_heads: list[dict], lm: dict, vm: dict,
                       draw_numbers: bool = True, record_handles: bool = True,
-                      draw_global_marks: bool = True):
+                      draw_global_marks: bool = True,
+                      mark_sources: list[int] | None = None):
         o = self.o
         S = self.S
         step = vm["chord_step"]
@@ -1581,9 +2236,28 @@ class _LayoutEngine:
         elif o.justify and not is_last_system and not any(me.get("manual_w") for me in system):
             target = content_w
         gscale = 1.0
+        keep_prot = False
+
+        def _gap_draw(me: dict, key: str, base: float) -> float:
+            """按行缩放系数绘制 lead_gap/trail_gap；若保留前奏括号净空，则该净空不参与压缩。"""
+            g = float(me.get(key + "_gap", self.pad_m) or self.pad_m)
+            if not keep_prot:
+                return g * base
+            p = self._paren_gap_protect(me, key)
+            return p + (g - p) * base
+
         if abs(target - total_w) > 1e-6 and total_gaps > 1e-6:
             budget = target - total_ink - total_extra
-            gscale = max(0.0, budget / total_gaps) if budget > 1e-6 else 0.0
+            prot_all = sum(self._paren_gap_protect(me, "lead") + self._paren_gap_protect(me, "trail")
+                           for me in system)
+            if budget > 1e-6:
+                if prot_all > 1e-6 and budget >= prot_all and (total_gaps - prot_all) > 1e-6:
+                    keep_prot = True
+                    gscale = (budget - prot_all) / (total_gaps - prot_all)
+                else:
+                    gscale = budget / total_gaps
+            else:
+                gscale = 0.0
 
         page = self.page_idx
         y_base = self.y + vm["above"]
@@ -1592,8 +2266,7 @@ class _LayoutEngine:
         row_up_px = float(vm.get("row_up_px", 0.0) or 0.0)
         row_down_px = float(vm.get("row_down_px", chord_depth * step) or 0.0)
         row_offsets = vm.get("row_offsets") or lm.get("row_offsets") or {}
-        bar_top = y_base - row_up_px - self.cap_h - (dot_up_ext + 0.02 * S if rows_up else 0.03 * S)
-        bar_bottom = y_base + row_down_px + vm["below_tone"] + 0.02 * S
+        bar_top, bar_bottom = self._barline_extent(y_base, lm, vm)
 
         def low_dot_y(y_tone: float, n_ul: int) -> float:
             blk = (self.ul_first + (min(n_ul, 4) - 1) * self.ul_gap + self.ul_thick) if n_ul > 0 else 0.02 * S
@@ -1613,8 +2286,9 @@ class _LayoutEngine:
         repeat_start_set = set(getattr(sc_marks, "repeat_start", None) or set())
         repeat_end_map = dict(getattr(sc_marks, "repeat_end", None) or {})
         volta_map = dict(getattr(sc_marks, "voltas", None) or {})
-        dyn_map = dict(getattr(sc_marks, "dynamics", None) or {})
-        hair_map = dict(getattr(sc_marks, "hairpins", None) or {})
+        # 力度与渐强/渐弱按音轨归属：每行（合唱总谱的每个声部、多轨分行的每条音轨）只画本轨记号
+        dyn_map = self._marks_for_sources(mark_sources, "dynamics")
+        hair_map = self._marks_for_sources(mark_sources, "hairpins")
         kc_by_m = {int(kc[0]): kc for kc in (getattr(sc_marks, "key_changes", None) or [])}
         tc_by_m = {int(tc[0]): tc[1] for tc in (getattr(sc_marks, "tempo_changes", None) or [])}
 
@@ -1644,19 +2318,19 @@ class _LayoutEngine:
                 self._add(Item("circle", x=x_thin - self.dot_d * 1.15, y=ymid + ddy,
                                radius=self.dot_r * 0.95, color=self.note_color))
 
-        def _draw_measure_marks(mnum: int, x0: float, mwidth: float):
-            if mnum in kc_by_m:
+        def _draw_measure_marks(mnum: int, x0: float, mwidth: float, draw_global: bool = True):
+            if draw_global and mnum in kc_by_m:
                 kc = kc_by_m[mnum]
                 txt = str(kc[3] or "").strip() or "转调"
                 self._add(Item("text", x=x0 + 0.04 * S, y=bar_top - 1.68 * S, text=txt,
                                size=self.small_px * 1.06, color=self.note_color,
                                family=self.ui_family, bold=True, align="left"))
-            if mnum in tc_by_m:
+            if draw_global and mnum in tc_by_m:
                 yy_tc = bar_top - (1.46 * S if mnum in kc_by_m else 1.14 * S)
                 self._add(Item("text", x=x0 + 0.04 * S, y=yy_tc, text=f"♩={float(tc_by_m[mnum]):g}",
                                size=self.small_px * 1.02, color=self.note_color,
                                family=self.ui_family, align="left"))
-            if mnum in volta_map:
+            if draw_global and mnum in volta_map:
                 yv = bar_top - 1.00 * S
                 self._add(Item("line", x=x0 + 0.06 * S, y=yv, x2=x0 + mwidth - 0.08 * S, y2=yv,
                                width=max(1.3, 0.070 * S), color=self.note_color, cap="flat"))
@@ -1667,8 +2341,8 @@ class _LayoutEngine:
                                family=self.ui_family, bold=True, align="left"))
             if mnum in dyn_map:
                 self._add(Item("text", x=x0 + 0.10 * S, y=bar_top - 0.30 * S, text=str(dyn_map[mnum]),
-                               size=max(11.0, S * 0.64), color=self.note_color,
-                               family=self.ui_family, bold=True, align="left"))
+                               size=max(11.0, S * 0.72), color=self.note_color,
+                               family="Times New Roman", bold=True, italic=True, align="left"))
             if mnum in hair_map:
                 ymid = bar_top - 0.54 * S
                 # 同小节既有力度记号又有渐强/渐弱线时，把发夹线起点让到力度字母右侧，避免叠在一起
@@ -1687,7 +2361,9 @@ class _LayoutEngine:
             m: JMeasure = me["measure"]
             # 当前小节按行缩放系数 gscale 伸缩间距后的绘制宽度（数字墨迹宽不参与缩放）
             m_ink = sum(e["ink_w"] for e in me["entries"])
-            mw = m_ink + (me["width"] - m_ink) * gscale
+            m_prot = ((self._paren_gap_protect(me, "lead") + self._paren_gap_protect(me, "trail"))
+                      if keep_prot else 0.0)
+            mw = m_ink + (me["width"] - m_ink - m_prot) * gscale + m_prot
             if me["has_final"]:
                 mw += self.final_extra
             x_m0 = x
@@ -1711,7 +2387,7 @@ class _LayoutEngine:
             else:
                 self._add(Item("line", x=x_m0, y=bar_top, x2=x_m0, y2=bar_bottom, width=self.bar_w,
                                color=self.note_color, cap="flat"))
-            cur_x = x_m0 + me.get("lead_gap", self.pad_m) * gscale
+            cur_x = x_m0 + _gap_draw(me, "lead", gscale)
             run: list[dict] = []
             runs: list[list[dict]] = []
             run_beat = None
@@ -1724,6 +2400,8 @@ class _LayoutEngine:
                 e["x_left"] = cx - e["digit_area_w"] / 2.0
                 e["x_right"] = cx + e["digit_area_w"] / 2.0
                 e["abs_left"] = cur_x
+                e["measure_start_x"] = x_m0
+                e["measure_bar_x"] = (x_m0 + mw - (self.final_extra if me["has_final"] else 0.0))
                 if sym.kind == "dash":
                     # 增时线长度固定约 0.72 个字号（参考《红豆词》），不随长音周期被拉长；
                     # 和弦的增时线按前一和弦的每个音所在行分别绘制（每一行都有 —）
@@ -1750,7 +2428,8 @@ class _LayoutEngine:
                     beat_idx = int(sym.start - m.start)
                 except Exception:
                     beat_idx = 0
-                if sym.underlines > 0 and sym.kind != "blank":
+                _e_ul_tone = any((t.get("ul") or 0) > 0 for t in (e.get("tones") or []) if not t.get("hidden"))
+                if (sym.underlines > 0 or _e_ul_tone) and sym.kind != "blank":
                     # 三连音组内保持连写；普通音符严格按拍分组（每满一拍断开）
                     tgroup = int(e.get("tgroup", 0) or 0)
                     gkey = ("t", tgroup) if tgroup else ("b", beat_idx)
@@ -1768,29 +2447,34 @@ class _LayoutEngine:
                 tones = e["tones"]
                 vis_tones = [t for t in tones if not t.get("hidden")]
                 e["tone_map"] = {}
+
+                def _sustain_on_beat(src_list, sym_start):
+                    """该持续音在当前拍位是否应画增时线“—”（每个整拍一条，与真实时值对应）。"""
+                    try:
+                        for _sg, _sni in (src_list or []):
+                            if 0 <= _sg < len(self.score.tracks):
+                                _snt = self.score.tracks[_sg].notes[_sni] if 0 <= _sni < len(self.score.tracks[_sg].notes) else None
+                                if _snt is None or getattr(_snt, "grace", False) or _snt.dur <= 0:
+                                    continue
+                                if not (_snt.start <= sym_start < _snt.end):
+                                    continue
+                                if _snt.start.denominator == 1 and sym_start.denominator == 1:
+                                    if _snt.dur == Fraction(3, 2):
+                                        _ndash = 0
+                                    else:
+                                        _ndash = max(0, int(_snt.dur) - 1)
+                                    _dbeat = int(sym_start - _snt.start)
+                                    if 1 <= _dbeat <= _ndash:
+                                        return True
+                    except Exception:
+                        return False
+                    return False
+
+                _prim_dash_done = False
                 for ti, t in enumerate(tones):
                     if t.get("hidden"):
                         # 持续音：在应写增时线的整拍位置画“—”（与真实时值对应，不再重复数字和延音弧线）
-                        _on_beat = False
-                        try:
-                            for _sg, _sni in (t.get("src") or []):
-                                if 0 <= _sg < len(self.score.tracks):
-                                    _snt = self.score.tracks[_sg].notes[_sni] if 0 <= _sni < len(self.score.tracks[_sg].notes) else None
-                                    if _snt is None or getattr(_snt, "grace", False) or _snt.dur <= 0:
-                                        continue
-                                    if not (_snt.start <= sym.start < _snt.end):
-                                        continue
-                                    if _snt.start.denominator == 1 and sym.start.denominator == 1:
-                                        if _snt.dur == Fraction(3, 2):
-                                            _ndash = 0
-                                        else:
-                                            _ndash = max(0, int(_snt.dur) - 1)
-                                        _dbeat = int(sym.start - _snt.start)
-                                        if 1 <= _dbeat <= _ndash:
-                                            _on_beat = True
-                                            break
-                        except Exception:
-                            _on_beat = False
+                        _on_beat = _sustain_on_beat(t.get("src"), sym.start)
                         if _on_beat:
                             _lv_h = float(t.get("vlevel", t.get("level", 0)))
                             _off_h = row_offsets.get(round(_lv_h, 4))
@@ -1804,6 +2488,19 @@ class _LayoutEngine:
                     lv_draw = float(t.get("vlevel", level))
                     off_px = row_offsets.get(round(lv_draw, 4))
                     y_tone = y_base + (float(off_px) if off_px is not None else lv_draw * step)
+                    # 单轨合并：主声部的长音在整拍处被其他声部同音重新起音合并到伴奏行显示时，
+                    # 主旋律行仍须补画增时线“—”，否则旋律行看起来少了拍、时值与其它模式不一致。
+                    if not _prim_dash_done and int(getattr(sym, "primary_idx", -1)) >= 0:
+                        _pg0 = int(sym.primary_idx)
+                        _psrc = [(g, n) for (g, n) in (t.get("src") or []) if int(g) == _pg0]
+                        if _psrc and _sustain_on_beat(_psrc, sym.start):
+                            _prim_dash_done = True
+                            _off_0 = row_offsets.get(0.0)
+                            _y_0 = y_base + (float(_off_0) if _off_0 is not None else 0.0)
+                            _dh_0 = 0.31 * S
+                            self._add(Item("line", x=cx - _dh_0, y=_y_0 - 0.345 * S,
+                                           x2=cx + _dh_0, y2=_y_0 - 0.345 * S,
+                                           width=max(1.6, S * 0.085), color=self.note_color, cap="round"))
                     dw = t["dw"]
                     total_tone_w = t["acc_w"] + dw
                     # 每个音（含和弦中的各音）各自以音符列中心对齐
@@ -1822,14 +2519,11 @@ class _LayoutEngine:
                     else:
                         e["tone_map"][level] = t
                     if t["acc"]:
-                        if o.accidental_float:
-                            # 浮标式变音记号：像调号一样缩小、加粗，写在音符左上方，落在音符间距里，不占音符长度
-                            self._add(Item("text", x=digit_x + 0.10 * S, y=y_tone - self.acc_float_dy, text=t["acc"],
-                                           size=self.acc_float_px, color=self.note_color, family=self.ui_family,
-                                           align="right", bold=True))
-                        else:
-                            self._add(Item("text", x=digit_x, y=y_tone - 0.045 * S, text=t["acc"], size=self.acc_px,
-                                           color=self.note_color, family=self.digit_family, align="right", bold=False))
+                        # 升降记号：专业 ♯ / ♭ 字形，缩小贴在数字左上角；零宽度，完全不占间距与音符空间
+                        glyph = self.acc_glyph.get(t["acc"], t["acc"])
+                        self._add(Item("text", x=digit_x + 0.015 * S, y=y_tone - self.acc_float_dy,
+                                       text=glyph, size=self.acc_float_px, color=self.note_color,
+                                       family=self.acc_family, align="center", bold=True))
                     self._add(Item("text", x=digit_x, y=y_tone, text=t["digit"], size=S, color=self.note_color,
                                    family=self.digit_family, align="left", bold=False))
                     # 八度点：逐个音符标在自己的正上方 / 正下方（低八度点在各自数字与减时线下方）
@@ -1847,90 +2541,121 @@ class _LayoutEngine:
                                 self._add(Item("circle", x=t["digit_cx"], y=fy + k * self.dot_row,
                                                radius=self.dot_r, color=self.note_color))
 
-                # 表情/演奏记号：重音 >、延长记号（弧+点）、呼吸记号
+                # 表情/演奏记号：重音 >、装饰音（波音/颤音/回音/滑音）、延长记号（弧+点）、换气记号
+                orn_set = set(getattr(sym, "ornaments", None) or ()) if sym.kind == "note" else set()
                 if vis_tones and (getattr(sym, "accent", False) or getattr(sym, "fermata", False)
-                                  or getattr(sym, "breath", False)):
+                                  or getattr(sym, "breath", False) or orn_set):
                     top_t_mk = min(vis_tones, key=lambda tt: float(tt.get("y", y_base)))
                     top_y_mk = float(top_t_mk.get("y", y_base))
                     tp_mk = top_t_mk.get("pitch")
                     oct_mk = min(max(0, tp_mk.octave), 4) if tp_mk is not None else 0
                     oct_ext_mk = (0.07 * S + 2.0 * self.dot_r + (oct_mk - 1) * self.dot_row) if oct_mk > 0 else 0.0
                     top_clear_mk = top_y_mk - self.cap_h - oct_ext_mk
-                    if getattr(sym, "accent", False):
+                    has_acc_mk = bool(getattr(sym, "accent", False))
+                    if has_acc_mk:
                         self._add(Item("text", x=cx, y=top_clear_mk - 0.10 * S, text=">",
                                        size=max(11.0, S * 0.78), color=self.note_color,
                                        family=self.ui_family, bold=True, align="center"))
+                    if orn_set:
+                        orn_y = top_clear_mk - (0.80 * S if has_acc_mk else 0.42 * S)
+                        for oid in ORNAMENT_ORDER:
+                            if oid in orn_set:
+                                self._draw_ornament(oid, cx, orn_y, S)
                     if getattr(sym, "fermata", False):
-                        fy = top_clear_mk - 0.20 * S
+                        if orn_set:
+                            fy = top_clear_mk - 1.04 * S
+                        elif has_acc_mk:
+                            fy = top_clear_mk - 0.62 * S
+                        else:
+                            fy = top_clear_mk - 0.20 * S
                         self._add(Item("arc", x=cx - 0.34 * S, y=fy, x2=cx + 0.34 * S, y2=fy,
                                        lift=0.26 * S, width=max(1.5, S * 0.070), color=self.note_color))
                         self._add(Item("circle", x=cx, y=fy - 0.085 * S,
                                        radius=max(1.7, self.dot_r * 0.95), color=self.note_color))
                     if getattr(sym, "breath", False):
-                        self._add(Item("text", x=cx + e["digit_area_w"] / 2.0 + 0.22 * S,
-                                       y=top_y_mk - 0.20 * S, text=",",
-                                       size=max(11.0, S * 0.74), color=self.note_color,
-                                       family=self.ui_family, bold=True, align="center"))
+                        self._draw_breath_mark(cx + e["digit_area_w"] / 2.0 + 0.13 * S,
+                                               top_y_mk - 0.60 * S, S)
 
-                # 倚音（小音符）：写在主音左上方，带一条小斜线，不占独立拍位
+                # 倚音（小音符）：前倚音在主音左上方，后倚音在主音右上方；短倚音带斜线，长倚音不带
                 if sym.kind == "note" and getattr(sym, "graces", None) and vis_tones:
-                    gsz = max(11.0, S * 0.55)
+                    pre_gs = [gp for gp in sym.graces if not getattr(gp, "after", False)]
+                    post_gs = [gp for gp in sym.graces if getattr(gp, "after", False)]
+                    gsz = max(10.5, S * 0.53)
                     gfam = self.digit_family
                     gfm = self._fm(gfam, gsz, False)
-                    g_gap = 0.05 * S
-                    ws = []
-                    for gp in sym.graces:
-                        w = gfm.horizontalAdvance(str(gp.digit)) + g_gap
-                        if gp.acc:
-                            w += gfm.horizontalAdvance(gp.acc) * 0.72 + 0.02 * S
-                        ws.append(w)
-                    anchor_x = min(t["digit_left"] for t in vis_tones)
-                    gx = anchor_x - sum(ws) - 0.03 * S
-                    g_start_x = gx
-                    grace_top_y = min(t["y"] for t in vis_tones) if vis_tones else y_base
+                    g_gap = 0.045 * S
+                    grace_top_y = min(t["y"] for t in vis_tones)
                     gy = grace_top_y - 0.94 * S
-                    for gp, w in zip(sym.graces, ws):
+                    gr = max(1.0, self.dot_r * 0.52)
+
+                    def _grace_acc_w(gp) -> float:
+                        return gsz * 0.34 if gp.acc else 0.0
+
+                    def _draw_grace_digit(gp, x0: float):
                         if gp.acc:
-                            self._add(Item("text", x=gx + 0.05 * S, y=gy - 0.34 * S, text=gp.acc, size=gsz * 0.78,
-                                           color=self.note_color, family=self.ui_family, bold=True, align="left"))
-                        dx = gx + ((gfm.horizontalAdvance(gp.acc) * 0.72 + 0.03 * S) if gp.acc else 0.0)
-                        self._add(Item("text", x=dx, y=gy, text=str(gp.digit), size=gsz, color=self.note_color,
-                                       family=gfam, align="left"))
+                            gglyph = self.acc_glyph.get(gp.acc, gp.acc)
+                            self._add(Item("text", x=x0, y=gy - 0.28 * S, text=gglyph,
+                                           size=max(8.0, gsz * 0.62), color=self.note_color,
+                                           family=self.acc_family, align="left", bold=True))
+                        dx = x0 + _grace_acc_w(gp)
+                        self._add(Item("text", x=dx, y=gy, text=str(gp.digit), size=gsz,
+                                       color=self.note_color, family=gfam, align="left"))
                         dcx = dx + gfm.horizontalAdvance(str(gp.digit)) / 2.0
-                        gr = max(1.1, self.dot_r * 0.55)
                         if gp.octave > 0:
                             for k in range(min(gp.octave, 2)):
-                                self._add(Item("circle", x=dcx, y=gy - gsz * 0.84 - k * (self.dot_d * 0.62),
+                                self._add(Item("circle", x=dcx, y=gy - gsz * 0.82 - k * (self.dot_d * 0.62),
                                                radius=gr, color=self.note_color))
                         elif gp.octave < 0:
                             for k in range(min(-gp.octave, 2)):
                                 self._add(Item("circle", x=dcx, y=gy + gsz * 0.26 + k * (self.dot_d * 0.62),
                                                radius=gr, color=self.note_color))
-                        gx += w
-                    self._add(Item("line", x=g_start_x - 0.02 * S, y=gy + 0.16 * S,
-                                   x2=anchor_x - 0.05 * S, y2=gy - 0.14 * S,
-                                   width=max(1.2, S * 0.052), color=self.note_color, cap="round"))
+
+                    if pre_gs:
+                        ws = [gfm.horizontalAdvance(str(gp.digit)) + g_gap + _grace_acc_w(gp) for gp in pre_gs]
+                        anchor_x = min(t["digit_left"] for t in vis_tones)
+                        gx = anchor_x - sum(ws) - 0.03 * S
+                        g_start_x = gx
+                        for gp, w in zip(pre_gs, ws):
+                            _draw_grace_digit(gp, gx)
+                            gx += w
+                        if any(not getattr(gp, "long", False) for gp in pre_gs):
+                            self._add(Item("line", x=g_start_x - 0.05 * S, y=gy + 0.16 * S,
+                                           x2=anchor_x - 0.05 * S, y2=gy - 0.13 * S,
+                                           width=max(1.15, S * 0.048), color=self.note_color, cap="round"))
+                    if post_gs:
+                        ws = [gfm.horizontalAdvance(str(gp.digit)) + g_gap + _grace_acc_w(gp) for gp in post_gs]
+                        anchor_r = max(t["digit_right"] for t in vis_tones)
+                        gx = anchor_r + 0.09 * S
+                        g_start_x = gx
+                        for gp, w in zip(post_gs, ws):
+                            _draw_grace_digit(gp, gx)
+                            gx += w
+                        if any(not getattr(gp, "long", False) for gp in post_gs):
+                            self._add(Item("line", x=g_start_x - 0.03 * S, y=gy + 0.16 * S,
+                                           x2=gx - 0.04 * S, y2=gy - 0.13 * S,
+                                           width=max(1.15, S * 0.048), color=self.note_color, cap="round"))
 
                 # 附点：单轨合并逐音分别标在各自数字右侧（不同声部可有不同附点）；其余模式沿用整列一个附点
                 _per_dot = any(t.get("dot") is not None for t in vis_tones)
                 if _per_dot:
                     for t in vis_tones:
                         if t.get("dot"):
-                            ax = t["digit_right"] + 0.10 * S + self.dot_r
+                            ax = t["digit_right"] + self._dot_gap_px() + self.dot_r
                             ay = t["y"] - 0.055 * S
                             self._add(Item("circle", x=ax, y=ay, radius=self.dot_r, color=self.note_color))
                 elif sym.aug_dot:
-                    # 附点位置靠下：类似中文句号“。”相对文字的位置（数字右下、贴近基线）
-                    ax = cx + e["digit_area_w"] / 2.0 + 0.15 * S + self.dot_r
+                    # 附点位置靠下：类似中文句号“。”相对文字的位置（数字右下、贴近基线），并紧跟前音
+                    ax = cx + e["digit_area_w"] / 2.0 + self._dot_gap_px() + self.dot_r
                     ay = (min(t["y"] for t in vis_tones) if vis_tones else y_base) - 0.055 * S
                     self._add(Item("circle", x=ax, y=ay, radius=self.dot_r, color=self.note_color))
 
                 # 歌词：每条有歌词的音轨各占一段行；同一音轨多段歌词在该轨自己的行段内
                 # 逐段纵向排列，始终紧跟在本音轨音符正下方（合唱总谱每轨一行，多段词上下对齐）。
-                lyr_px = vm.get("lyric_px", max(11.0, S * 0.66))
-                lyr_row_step = float(vm.get("lyric_row_step", lyr_px * 1.28) or (lyr_px * 1.28))
+                lyr_px = vm.get("lyric_px", max(12.0, S * 0.80))
+                lyr_row_step = float(vm.get("lyric_row_step", lyr_px * 1.42) or (lyr_px * 1.42))
+                lyr_gap = float(vm.get("lyric_gap_top", 0.68 * S))
                 ly_y = (y_base + row_down_px + vm.get("below_tone", 0.0)
-                        + 0.28 * S + lyr_px * 0.86) if sym.kind == "note" else 0.0
+                        + lyr_gap + lyr_px * 0.86) if sym.kind == "note" else 0.0
                 ly_map_box: dict[int, float] = {}
                 if sym.kind == "note":
                     lyr_tracks = vm.get("lyric_tracks") or []
@@ -1965,11 +2690,31 @@ class _LayoutEngine:
                                 if not ltxt:
                                     continue
                                 yy = ly_y + (ri0 + vv) * lyr_row_step
-                                self._add(Item("text", x=cx, y=yy, text=ltxt, size=_fit_lyr_size(ltxt),
+                                lsz = _fit_lyr_size(ltxt)
+                                self._add(Item("text", x=cx, y=yy, text=ltxt, size=lsz,
                                                color=self.note_color, family=self.ui_family, align="center"))
+                                # v2.7.4：同一音轨多段歌词时，在每段首句首音左侧自动标注 “1.” “2.” 段号
+                                if nv >= 2 and (lti, vv, sym.start) in self._verse_number_marks():
+                                    n_px = max(10.5, lyr_px * 0.90)
+                                    n_txt = f"{vv + 1}."
+                                    nfm = self._fm(self.ui_family, n_px, False)
+                                    lfm_w = self._fm(self.ui_family, lsz, False).horizontalAdvance(ltxt)
+                                    x_num = cx - max(lfm_w, 0.9 * S) / 2.0 - 0.12 * S
+                                    self._add(Item("text", x=x_num, y=yy, text=n_txt, size=n_px,
+                                                   color=self.note_color, family=self.ui_family,
+                                                   align="right"))
                     elif getattr(sym, "lyric", ""):
-                        self._add(Item("text", x=cx, y=ly_y, text=sym.lyric, size=_fit_lyr_size(sym.lyric),
+                        ltxt = sym.lyric
+                        lsz = _fit_lyr_size(ltxt)
+                        self._add(Item("text", x=cx, y=ly_y, text=ltxt, size=lsz,
                                        color=self.note_color, family=self.ui_family, align="center"))
+                        if ((0, 0, sym.start) in self._verse_number_marks()):
+                            n_px = max(10.5, lyr_px * 0.90)
+                            nfm = self._fm(self.ui_family, n_px, False)
+                            lfm_w = self._fm(self.ui_family, lsz, False).horizontalAdvance(ltxt)
+                            self._add(Item("text", x=cx - max(lfm_w, 0.9 * S) / 2.0 - 0.12 * S,
+                                           y=ly_y, text="1.", size=n_px,
+                                           color=self.note_color, family=self.ui_family, align="right"))
 
                 # 高亮框（空白占位不画框）
                 if sym.kind != "blank":
@@ -1982,7 +2727,12 @@ class _LayoutEngine:
                     box_top_tone_y = min(t["y"] for t in _vbox) if _vbox else y_base
                     box_bot_tone_y = max(t["y"] for t in _vbox) if _vbox else y_base
                     box_top = box_top_tone_y - self.cap_h - up_ext - (0.07 * S if up_ext else 0.10 * S)
-                    bot_blk = (self.ul_first + (min(sym.underlines, 4) - 1) * self.ul_gap + self.ul_thick) if sym.underlines > 0 else 0.02 * S
+                    _ul_box = min(sym.underlines, 4)
+                    for _tv in vis_tones:
+                        _bv = _tv.get("ul")
+                        if _bv is not None:
+                            _ul_box = max(_ul_box, min(int(_bv), 4))
+                    bot_blk = (self.ul_first + (_ul_box - 1) * self.ul_gap + self.ul_thick) if _ul_box > 0 else 0.02 * S
                     down_ext = (0.07 * S + 2.0 * self.dot_r + (min(-bot_oct, 4) - 1) * self.dot_row) if bot_oct < 0 else 0.0
                     box_bottom = box_bot_tone_y + bot_blk + down_ext + 0.05 * S
                     box_w = max(e["content_w"] + 0.24 * S, e["digit_area_w"] + 0.36 * S)
@@ -2017,7 +2767,7 @@ class _LayoutEngine:
                                        "tie_base_y": tie_base_y,
                                        "tone_pos": tone_pos})
                 cur_x += slot
-            cur_x += me.get("trail_gap", self.pad_m) * gscale
+            cur_x += _gap_draw(me, "trail", gscale)
             if run:
                 runs.append(run)
 
@@ -2062,14 +2812,20 @@ class _LayoutEngine:
             # 相邻两拍（两组）之间留出清晰可见的间隙，绝不连在一起。
             idx_map = {id(e): k for k, e in enumerate(ents)}
             ul_gap_x = max(2.2, 0.10 * S)
+            def _e_has_underlines(ev):
+                if ev is None or ev["sym"].kind in ("dash", "blank"):
+                    return False
+                if ev["sym"].underlines > 0:
+                    return True
+                return any((t.get("ul") or 0) > 0 for t in (ev.get("tones") or []) if not t.get("hidden"))
             def _ul_clamp(seg_x1, seg_x2, first_cx, last_cx, first_i, last_i):
                 prev_e = ents[first_i - 1] if first_i > 0 else None
-                if prev_e is not None and prev_e["sym"].kind not in ("dash", "blank") and prev_e["sym"].underlines > 0:
+                if _e_has_underlines(prev_e):
                     pcx = prev_e.get("cx")
                     if pcx is not None:
                         seg_x1 = max(seg_x1, (pcx + first_cx) / 2.0 + ul_gap_x / 2.0)
                 nxt_e = ents[last_i + 1] if last_i + 1 < len(ents) else None
-                if nxt_e is not None and nxt_e["sym"].kind not in ("dash", "blank") and nxt_e["sym"].underlines > 0:
+                if _e_has_underlines(nxt_e):
                     ncx = nxt_e.get("cx")
                     if ncx is not None:
                         seg_x2 = min(seg_x2, (last_cx + ncx) / 2.0 - ul_gap_x / 2.0)
@@ -2096,7 +2852,10 @@ class _LayoutEngine:
                         for e in rr:
                             t = e["tone_map"].get(row)
                             _ut_e = t.get("ul") if t is not None else None
-                            _ul_eff = int(_ut_e) if _ut_e is not None else e["sym"].underlines
+                            if t is None:
+                                _ul_eff = 0      # 该行本列没有音符：不借列级减时线补画
+                            else:
+                                _ul_eff = int(_ut_e) if _ut_e is not None else e["sym"].underlines
                             if t is not None and _ul_eff >= lev:
                                 half = t["dw"] / 2.0 + 0.045 * S
                                 x1 = t["digit_cx"] - half
@@ -2118,10 +2877,11 @@ class _LayoutEngine:
                             c1, c2 = _ul_clamp(seg_x1, seg_x2, first_cx, last_cx, first_i, last_i)
                             draw_ul(c1, c2, seg_y)
 
-            if draw_global_marks and self._has_score_marks:
-                _draw_measure_marks(mnum_cur, x_m0, mw)
-            _lead_draw = me.get("lead_gap", self.pad_m) * gscale
-            _trail_draw = me.get("trail_gap", self.pad_m) * gscale
+            # 结构记号（反复/房子/转调/变速）只在主谱表画；力度与渐强线每个声部按本轨归属画
+            if self._has_score_marks:
+                _draw_measure_marks(mnum_cur, x_m0, mw, draw_global=draw_global_marks)
+            _lead_draw = _gap_draw(me, "lead", gscale)
+            _trail_draw = _gap_draw(me, "trail", gscale)
             _trail_edge = x_m0 + mw - (self.final_extra if me["has_final"] else 0.0)
             if record_handles:
                 self.measure_handles.append({
@@ -2162,8 +2922,124 @@ class _LayoutEngine:
                 self._add(Item("line", x=end_bar_x, y=bar_top, x2=end_bar_x, y2=bar_bottom,
                                width=self.bar_w, color=self.note_color, cap="flat"))
 
+        # 前奏/片段无含义括号：跨小节/跨系统的大圆括号（纯视觉标记，不影响时值与播放）
+        self._draw_phrase_parens(system, mark_sources or [], bar_top, bar_bottom)
         # 连音线
         self.y = y_base + vm["below"] + S * (0.50 + 1.05 * max(0.0, self.line_spacing))
+
+    def _draw_phrase_paren(self, x_tip: float, y_top: float, y_bot: float, S: float, side: str = "open"):
+        """绘制一个细长、尖端收锋的填充圆括号（open=“(”，close=“)”）。"""
+        h = max(1.0, y_bot - y_top)
+        w = max(2.2, 0.16 * S)
+        if side == "open":
+            cmds = [
+                ("M", x_tip, y_top),
+                ("C", x_tip - 1.30 * w, y_top + 0.16 * h, x_tip - 1.30 * w, y_bot - 0.16 * h, x_tip, y_bot),
+                ("C", x_tip - 0.62 * w, y_bot - 0.20 * h, x_tip - 0.62 * w, y_top + 0.20 * h, x_tip, y_top),
+                ("Z",),
+            ]
+        else:
+            cmds = [
+                ("M", x_tip, y_top),
+                ("C", x_tip + 1.30 * w, y_top + 0.16 * h, x_tip + 1.30 * w, y_bot - 0.16 * h, x_tip, y_bot),
+                ("C", x_tip + 0.62 * w, y_bot - 0.20 * h, x_tip + 0.62 * w, y_top + 0.20 * h, x_tip, y_top),
+                ("Z",),
+            ]
+        self._add_path(cmds, fill=True)
+
+    def _draw_phrase_parens(self, system: list[dict], mark_sources: list[int],
+                            bar_top: float, bar_bottom: float):
+        """按 Track.paren_ranges 在系统首尾绘制无含义前奏括号；跨系统时起始行只画左括号、
+        结束行只画右括号（与参考谱图2一致）。"""
+        if not mark_sources:
+            return
+        S = self.S
+        ranges: list[tuple[Fraction, Fraction]] = []
+        seen: set = set()
+        for si in mark_sources:
+            if not (0 <= si < len(self.score.tracks)):
+                continue
+            tr = self.score.tracks[si]
+            for rng in (getattr(tr, "paren_ranges", None) or []):
+                try:
+                    rs, re = Fraction(rng[0]), Fraction(rng[1])
+                except Exception:
+                    continue
+                if re > rs and (rs, re) not in seen:
+                    seen.add((rs, re))
+                    ranges.append((rs, re))
+        if not ranges or not system:
+            return
+        try:
+            m_first = int(system[0]["measure"].number)
+            m_last = int(system[-1]["measure"].number)
+            mlen = self.score.measure_len
+            t_sys_start = Fraction(m_first - 1) * mlen
+            t_sys_end = Fraction(m_last) * mlen
+        except Exception:
+            return
+        ents: list[tuple[Fraction, Fraction, dict]] = []
+        for me in system:
+            for e in me.get("entries", []):
+                sym = e.get("sym")
+                if sym is None:
+                    continue
+                st = Fraction(sym.start)
+                en = st + Fraction(sym.dur or 0)
+                ents.append((st, en, e))
+        ents.sort(key=lambda x: (x[0], x[1]))
+        ents_x = sorted(ents, key=lambda x: (float(x[2].get("abs_left", x[2].get("x_left", 0.0))), x[0]))
+        y_top = bar_top - 0.04 * S
+        y_bot = bar_bottom + 0.04 * S
+        content_l = self._content_left()
+        content_r = self.W - self.margin
+        pw = max(2.2, 0.16 * S)
+        bulge = 1.30 * pw
+        for rs, re in ranges:
+            if not (re > t_sys_start and rs < t_sys_end):
+                continue
+            idx_in = [i for i, (st, en, _e) in enumerate(ents_x) if en > rs and st < re]
+            if not idx_in:
+                continue
+            inside = [ents_x[i] for i in idx_in]
+            draw_open = (t_sys_start <= rs < t_sys_end)
+            draw_close = (t_sys_start < re <= t_sys_end)
+            if not (draw_open or draw_close):
+                continue
+            if draw_open:
+                st0, _en0, e0 = inside[0]
+                x_first = float(e0.get("abs_left", e0.get("x_left", content_l)))
+                bar_x0 = float(e0.get("measure_start_x", content_l) or content_l)
+                m_open = int(rs // mlen) + 1 if mlen > 0 else 1
+                clear_l = self._phrase_paren_clearances(m_open, True)
+                # 括号曲线最外缘必须位于小节线/反复线右侧 clear_l 之外，绝不与小节线相交
+                x_tip = max(x_first - 0.30 * S, bar_x0 + clear_l + bulge + 0.03 * S)
+                self._draw_phrase_paren(x_tip, y_top, y_bot, S, side="open")
+            if draw_close:
+                # 括号终点：若结束音后紧跟增时线（"-"，可能恰在终点拍位），右括号放在增时线之后
+                ci = idx_in[-1]
+                j = ci + 1
+                while j < len(ents_x):
+                    stj, _enj, ej = ents_x[j]
+                    syj = ej.get("sym")
+                    if (syj is not None and getattr(syj, "kind", "") == "dash"
+                            and stj <= re + Fraction(1, 1000)):
+                        ci = j
+                        j += 1
+                        continue
+                    break
+                _st1, _en1, e1 = ents_x[ci]
+                x_last = (float(e1.get("abs_left", e1.get("x_left", content_l)))
+                          + float(e1.get("ink_w", 0.8 * S)))
+                bar_x1 = float(e1.get("measure_bar_x", 0.0) or 0.0)
+                m_close = (int(re // mlen) if mlen > 0 and re % mlen == 0
+                           else (int(re // mlen) + 1 if mlen > 0 else 1))
+                clear_r = self._phrase_paren_clearances(m_close, False)
+                # 曲线最右缘必须收在小节线/反复线左侧 clear_r 之外，不贴线也不压线
+                limit_tip = (bar_x1 - clear_r - bulge) if bar_x1 > 0.0 else (content_r - bulge)
+                x_tip = min(x_last + 0.26 * S, limit_tip)
+                x_tip = max(content_l, x_tip)
+                self._draw_phrase_paren(x_tip, y_top, y_bot, S, side="close")
 
     def _add_box(self, gi: int, page: int, x: float, y: float, w: float, h: float,
                  beat_start: Fraction, beat_end: Fraction, kind: str, sym=None,
@@ -2255,7 +3131,7 @@ def layout_score(score: Score, opts: RenderOptions, mode: str = "multi",
                  lines: Optional[list[JLine]] = None) -> LayoutResult:
     if lines is None:
         sel_n = len([t for t in score.tracks if t.selected and t.notes])
-        pad_other = bool(mode in ("multi", "choir") and getattr(opts, "pad_other_tracks", True) and sel_n > 1)
+        pad_other = bool(mode in ("multi", "choir", "score") and getattr(opts, "pad_other_tracks", True) and sel_n > 1)
         blank = bool(getattr(opts, "other_track_rest", "zero") == "blank")
         lines = build_lines(score, mode, pad_other=pad_other, blank_rests=blank)
     engine = _LayoutEngine(score, lines, opts, mode=mode)

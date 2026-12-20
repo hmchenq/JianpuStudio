@@ -37,6 +37,19 @@ $readme = Join-Path $projectRoot "README.md"
 if (Test-Path $readme) {
     Copy-Item -LiteralPath $readme -Destination (Join-Path $outDir "README.md") -Force
 }
+# 开源许可与第三方组件 / 内置识图模型署名（Apache-2.0 合规随附）
+foreach ($docName in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+    $docPath = Join-Path $projectRoot $docName
+    if (Test-Path $docPath) {
+        Copy-Item -LiteralPath $docPath -Destination (Join-Path $outDir $docName) -Force
+    }
+}
+$licensesDir = Join-Path $projectRoot "licenses"
+if (Test-Path $licensesDir) {
+    $dstLic = Join-Path $outDir "licenses"
+    if (Test-Path $dstLic) { Remove-Item -LiteralPath $dstLic -Recurse -Force }
+    Copy-Item -LiteralPath $licensesDir -Destination $dstLic -Recurse -Force
+}
 
 # 预置一个干净的配置文件；删除后首次启动也会在 exe 同目录自动重新生成
 $ini = Join-Path $outDir "JianpuStudio.ini"

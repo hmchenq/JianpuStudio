@@ -2,42 +2,114 @@
 """简谱工坊主窗口。"""
 from __future__ import annotations
 
+import copy
+import ctypes
 import json
 import os
 import re
+import sys
 import time
 import traceback
 from fractions import Fraction
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPropertyAnimation, QSettings, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QKeySequence,
-                           QPainter, QShortcut, QTextCharFormat, QTextCursor, QTextFormat)
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox,
-                               QDialog, QDoubleSpinBox, QFileDialog, QFontComboBox, QFrame, QGridLayout, QInputDialog, QGroupBox,
-                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
-                               QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSlider, QSpinBox,
-                               QSplitter, QStatusBar, QTabWidget, QTextEdit, QToolBar, QToolButton, QVBoxLayout,
-                               QWidget)
+from PySide6.QtCore import (QEasingCurve, QEvent, QMimeData, QPoint, QPropertyAnimation, QRectF, QSettings, QSize, Qt,
+                            QTimer, Signal)
+from PySide6.QtGui import (QAction, QColor, QCursor, QDesktopServices, QDrag, QFont, QFontMetrics, QIcon, QKeySequence,
+                           QPainter, QPen, QShortcut, QTextCharFormat, QTextCursor, QTextFormat)
+from PySide6.QtWidgets import (QAbstractItemView, QAbstractButton, QApplication, QButtonGroup, QCheckBox, QColorDialog,
+                               QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFontComboBox, QFrame, QGridLayout,
+                               QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLayout, QLineEdit, QListWidget, QListWidgetItem,
+                               QMainWindow, QMenu, QMenuBar, QMessageBox, QPlainTextEdit, QPushButton, QRadioButton,
+                               QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget, QStatusBar,
+                               QTabWidget, QTextEdit, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 from . import APP_EN_NAME, APP_NAME, __version__, create_qsettings
 from .demo import DEMOS
-from .dialogs import (API_BASE_KEY, API_KEY_KEY, API_MODEL_KEY, EXPORT_SCALE_KEY, HelpDialog, RecognizeDialog,
-                      SettingsDialog)
+from .dialogs import (API_BASE_KEY, API_KEY_KEY, API_MODEL_KEY, EXPORT_SCALE_KEY, HelpDialog,
+                      RecognizeDialog, SettingsDialog)
+from .entry_keys import (ENTRY_ACTION_LABELS, key_event_token, load_entry_keys, normalize_key_token, pretty_key)
 from .fuzzy import FUZZY_CHOICES, FUZZY_DEFAULT, FUZZY_KEYS, fuzzy_correct
 from .jianpu_line import convert_notes_to_grace
-from .jianpu_text import JianpuParseError, parse_jianpu_text, score_to_text
+from .jianpu_text import (JianpuParseError, group_is_text, normalize_group_name, parse_jianpu_text,
+                          score_to_text)
 from .layout import PRESETS, RenderOptions, layout_score, options_from_preset
 from .midi_io import export_midi, load_midi
-from .model import Note, Score, Track
+from .model import (CUSTOM_INSTRUMENTS_KEY, GM_NAMES_ZH, TEMPO_TEXT_PRESETS, Note, Score, Track,
+                    format_custom_instruments, gm_name, load_custom_instruments, make_blank_score,
+                    parse_custom_instruments, resolve_instrument)
 from .paths import asset_path
 from .player import MidiIn, PlaybackEngine
 from .preview import PreviewCanvas
+from .text_locator import measure_segment, scan_text_tokens
 from .renderer import export_pdf, export_png, export_svg
-from .theme import ACCENT
 from .theory import KEY_CHOICES, jianpu_to_pitch, key_label, pitch_to_jianpu, tonic_base_midi
 
 PRESET_ORDER = ["经典", "雅致", "现代", "简约", "夜色"]
 TIME_CHOICES = ["4/4", "3/4", "2/4", "6/8", "3/8", "2/2", "4/8", "9/8", "12/8"]
+TEMPO_NUM_CHOICES = ["♩=60", "♩=72", "♩=82", "♩=96", "♩=108", "♩=120", "♩=144", "♩=168"]
+TEMPO_TEXT_CHOICES = ["柔情的", "如歌的慢板", "抒情的慢板", "庄严的慢板", "慢板", "柔板", "行板",
+                      "如歌的中板", "小行板", "中板", "小快板", "快板", "活泼的快板", "急板", "自由的散板"]
+
+# 辅助记号一览：分组 -> [(动作, 按钮符号, 中文名, 语法/用法提示)]
+PALETTE_GROUPS = [
+    ("装饰音", [
+        ("grace_pre", "^5", "前倚音", "短倚音带斜线：^5 3（选中主音后点击，自动在主音前加 ^ 小音符）"),
+        ("grace_pre_long", "^l5", "长前倚音", "长倚音不带斜线：^l5 3"),
+        ("grace_post", "1^2", "后倚音", "写在主音右上方：1^2"),
+        ("grace_post_long", "1^l2", "长后倚音", "长后倚音不带斜线：1^l2"),
+        ("orn_slide_up", "↗", "上滑音", "上滑音：1↑（符号写在音符上方）"),
+        ("orn_slide_down", "↘", "下滑音", "下滑音：1↓"),
+        ("orn_mordent", "〰", "波音", "波音/上波音：1w（锯齿形）"),
+        ("orn_mordent_lower", "〰↓", "下波音", "下波音：1W（带下垂竖线）"),
+        ("orn_mordent_double", "〰〰", "复波音", "复波音：1x（加长锯齿）"),
+        ("orn_trill", "tr", "短颤音", "短颤音 tr：1t"),
+        ("orn_trill_long", "tr~", "长颤音", "长颤音 tr~~~~：1T"),
+        ("orn_turn", "∿", "顺回音", "顺回音：1u"),
+        ("orn_turn_inv", "∿↓", "逆回音", "逆回音：1U"),
+    ]),
+    ("奏法 / 变音 / 时值", [
+        ("acc:#", "♯", "升号", "升号浮标：写在音符左上角，不占间距：#4"),
+        ("acc:b", "♭", "降号", "降号浮标：写在音符左上角，不占间距：b7"),
+        ("mark:accent", ">", "重音", "重音记号 >：1>"),
+        ("mark:fermata", "⌒•", "延长", "延长记号（弧+点）：1*"),
+        ("mark:breath", "❜", "换气", "换气记号：1!"),
+        ("mark:dot", "·", "附点", "附点：1. 或 1_."),
+        ("mark:underline", "_", "减时线", "减时线（每点一次多一条）：1_ / 1__"),
+        ("mark:tie", "~", "连音线", "同音连音线：1~ 1"),
+        ("insert:-", "—", "增时线", "增时线 -（每个加一拍）"),
+    ]),
+    ("力度 / 表情", [
+        ("insert:@p", "p", "弱", "力度：弱 p（写在目标音轨小节内；预览中右键音符也可设置）"),
+        ("insert:@pp", "pp", "很弱", "力度：很弱 pp"),
+        ("insert:@ppp", "ppp", "极弱", "力度：极弱 ppp"),
+        ("insert:@mp", "mp", "中弱", "力度：中弱 mp"),
+        ("insert:@mf", "mf", "中强", "力度：中强 mf"),
+        ("insert:@f", "f", "强", "力度：强 f"),
+        ("insert:@ff", "ff", "很强", "力度：很强 ff"),
+        ("insert:@fff", "fff", "极强", "力度：极强 fff"),
+        ("insert:@sfz", "sfz", "突强", "力度：突强 sfz"),
+        ("insert:@fp", "fp", "强后弱", "力度：强后弱 fp"),
+        ("insert:@cresc", "＜", "渐强", "渐强 @cresc（发夹线）"),
+        ("insert:@dim", "＞", "渐弱", "渐弱 @dim"),
+    ]),
+    ("结构 / 括号 / 小节", [
+        ("wrap:chord", "[ ]", "和弦", "和弦：选中音符后点击用方括号包裹；或插入 [1 3 5]"),
+        ("wrap:tuplet", "( )", "连音组", "连音符：选中音符后用圆括号包裹；或插入 ( 5_ 6_ 7_ )"),
+        ("insert:|", "|", "小节线", "小节线 |"),
+        ("insert:||:", "||:", "反复开始", "反复开始记号 ||:"),
+        ("insert::||", ":||", "反复结束", "反复结束记号 :||"),
+        ("insert:@1.", "1.", "第一房子", "第一房子（跳房子）@1."),
+        ("insert:@2.", "2.", "第二房子", "第二房子 @2."),
+        ("insert:@转1=G", "转1=", "转调", "转调 @转1=G"),
+        ("insert:@♩=96", "♩=", "变速", "小节变速 @♩=96"),
+    ]),
+]
+
+ORN_ACTION_CODES = {
+    "orn_slide_up": "↑", "orn_slide_down": "↓",
+    "orn_mordent": "w", "orn_mordent_lower": "W", "orn_mordent_double": "x",
+    "orn_trill": "t", "orn_trill_long": "T", "orn_turn": "u", "orn_turn_inv": "U",
+}
 MIDI_FILTER = "MIDI 文件 (*.mid *.midi);;所有文件 (*.*)"
 TEXT_FILTER = "简谱文本 (*.txt *.jianpu *.jp);;所有文件 (*.*)"
 IMG_FILTER = "图片文件 (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff);;所有文件 (*.*)"
@@ -46,6 +118,29 @@ IMG_FILTER = "图片文件 (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff);;所�
 def _safe_name(s: str, default: str = "简谱") -> str:
     s = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", (s or "").strip()).strip(". ")
     return s or default
+
+
+def _parse_tempo_input(raw: str, current_bpm: float) -> tuple[float, str]:
+    """把“曲速”输入框文本解析为 (数值 BPM, 文字描述)。
+    纯数字 / ♩=82 / 82 BPM 视为数值速度（文字描述为空）；
+    “柔情的”“如歌的慢板”等文字视为文字描述（表头不显示 ♩=，播放使用预设建议速度）。"""
+    cur = max(20.0, min(320.0, float(current_bpm or 96.0)))
+    s = (raw or "").strip()
+    if not s:
+        return cur, ""
+    m = re.fullmatch(r"[♩=＝\s]*(\d+(?:\.\d+)?)\s*(?:bpm|拍/分)?\s*", s, re.I)
+    if m:
+        raw_v = float(m.group(1))
+        # 低于 20 的单个/半个数字视为输入过程中（如输入 82 时先敲出的“8”），暂不应用，避免中途跳成 20
+        if raw_v < 20.0:
+            return cur, ""
+        v = min(320.0, raw_v)
+        return v, ""
+    # 输入过程中的不完整数值（如只敲了“♩=”或“90 BPM”的 bpm 部分）先保持原值，不误当文字描述
+    if re.fullmatch(r"[♩=＝\s\d.]+", s) or re.fullmatch(r"[♩=＝\s\d.]+bpm", s, re.I):
+        return cur, ""
+    preset = TEMPO_TEXT_PRESETS.get(s)
+    return (float(preset) if preset is not None else cur), s
 
 
 def _fmt_time(sec: float) -> str:
@@ -94,6 +189,242 @@ class ColorButton(QPushButton):
             self.set_color(c.name().upper())
             return True
         return False
+
+
+class _TitleBar(QWidget):
+    """单行自定义标题栏：承载品牌、菜单、功能按钮和窗口控制；空白处可拖动/双击最大化。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("appTitleBar")
+        self.setFixedHeight(42)
+        self._drag_offset: QPoint | None = None
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            win = self.window()
+            self._drag_offset = e.globalPosition().toPoint() - win.frameGeometry().topLeft()
+            wh = win.windowHandle()
+            if wh is not None and hasattr(wh, "startSystemMove") and not win.isMaximized() and not win.isFullScreen():
+                if wh.startSystemMove():
+                    self._drag_offset = None
+                    e.accept()
+                    return
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._drag_offset is not None and (e.buttons() & Qt.LeftButton):
+            win = self.window()
+            if not win.isMaximized() and not win.isFullScreen():
+                win.move(e.globalPosition().toPoint() - self._drag_offset)
+            e.accept()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        self._drag_offset = None
+        super().mouseReleaseEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.LeftButton and hasattr(self.window(), "_toggle_maximize"):
+            self.window()._toggle_maximize()
+            e.accept()
+            return
+        super().mouseDoubleClickEvent(e)
+
+
+class _SideCollapseRail(QWidget):
+    """右侧外观栏左缘的细窄折叠条：箭头 + 竖排“外观”，点击折叠/展开。"""
+
+    toggled = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("sideCollapseRail")
+        self.setFixedWidth(26)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        self.setCursor(Qt.PointingHandCursor)
+        self._collapsed = False
+        self._hover = False
+        self.setToolTip("折叠右侧外观栏")
+
+    def set_collapsed(self, collapsed: bool):
+        self._collapsed = bool(collapsed)
+        self.setToolTip("展开右侧外观栏" if self._collapsed else "折叠右侧外观栏")
+        self.update()
+
+    def enterEvent(self, e):
+        self._hover = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hover = False
+        self.update()
+        super().leaveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.toggled.emit()
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.fillRect(self.rect(), QColor("#252B36") if self._hover else QColor("#1A1D24"))
+        p.setPen(QPen(QColor("#2D3340"), 1))
+        p.drawLine(0, 0, 0, self.height())
+        cx = self.width() / 2.0
+        y = 18.0
+        pen = QPen(QColor("#A9C7F2") if self._hover else QColor("#7F8CA3"), 1.8)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        if self._collapsed:   # 指向左：展开
+            pts = [QPoint(int(cx + 3), int(y - 5)), QPoint(int(cx - 3), int(y)), QPoint(int(cx + 3), int(y + 5))]
+        else:                 # 指向右：折叠
+            pts = [QPoint(int(cx - 3), int(y - 5)), QPoint(int(cx + 3), int(y)), QPoint(int(cx - 3), int(y + 5))]
+        p.drawPolyline(pts)
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(11)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor("#DCE6F7") if self._hover else QColor("#8B95A8"))
+        for i, ch in enumerate("外观"):
+            p.drawText(QRectF(0, 42 + i * 15, self.width(), 14), Qt.AlignHCenter | Qt.AlignVCenter, ch)
+
+
+class _GroupTagButton(QPushButton):
+    """音轨行里的“组别”胶囊标签：只显示组名，点击后再弹出选择/编辑面板。"""
+
+    def __init__(self, group: str = "1", parent=None):
+        super().__init__(parent)
+        self.setObjectName("groupPill")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self.setFixedHeight(22)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.group_value = normalize_group_name(group)
+        self._refresh()
+
+    @staticmethod
+    def pretty_group(group: str) -> str:
+        g = normalize_group_name(group)
+        return f"组 {g}" if not group_is_text(g) else g
+
+    def set_group(self, group: str):
+        self.group_value = normalize_group_name(group)
+        self._refresh()
+
+    def _refresh(self):
+        g = self.group_value
+        self.setText(f"{self.pretty_group(g)}  ▾")
+        self.setToolTip(f"组别：{g}（点击修改或选择组别；同组音轨共用左侧括号）")
+
+
+class _GroupPickerPopup(QFrame):
+    """点击组别胶囊后弹出的轻量面板：输入新组名回车，或点选已有组别。"""
+
+    chosen = Signal(str)
+    closed = Signal()
+
+    def __init__(self, current_group: str, candidates: list[str], anchor: QWidget):
+        super().__init__(anchor.window(), Qt.Popup | Qt.FramelessWindowHint)
+        self.setObjectName("groupPicker")
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self._anchor = anchor
+        self._closed_sent = False
+        self.setFixedWidth(226)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 9, 10, 9)
+        lay.setSpacing(6)
+        cap = QLabel("组别")
+        cap.setObjectName("groupPickerCap")
+        lay.addWidget(cap)
+        self.edit = QLineEdit(current_group)
+        self.edit.setPlaceholderText("输入组名，回车确认")
+        self.edit.setMaxLength(20)
+        lay.addWidget(self.edit)
+        hint = QLabel("纯数字组名不上谱面（1、2…）；文字组名显示在括号左侧")
+        hint.setWordWrap(True)
+        hint.setObjectName("groupPickerHint")
+        lay.addWidget(hint)
+        self.list = QListWidget()
+        self.list.setObjectName("groupList")
+        self.list.setFrameShape(QFrame.NoFrame)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setFocusPolicy(Qt.NoFocus)
+        rows = 0
+        seen: set[str] = set()
+        for g in candidates:
+            g = normalize_group_name(g)
+            if not g or g in seen:
+                continue
+            seen.add(g)
+            label = f"组 {g} · 不上谱面" if not group_is_text(g) else g
+            it = QListWidgetItem(label)
+            it.setData(Qt.UserRole, g)
+            it.setSizeHint(QSize(0, 27))
+            self.list.addItem(it)
+            rows += 1
+        self.list.setFixedHeight(max(30, min(rows, 6) * 27 + 4))
+        lay.addWidget(self.list)
+        self.setStyleSheet(
+            "QFrame#groupPicker{background:#22262E;border:1px solid #3F4A5E;border-radius:10px;}"
+            "QFrame#groupPicker QLabel{background:transparent;color:#8E99AD;font-size:11px;border:none;}"
+            "QFrame#groupPicker QLabel#groupPickerCap{color:#B9C7DC;font-weight:700;font-size:11px;}"
+            "QFrame#groupPicker QLineEdit{background:#151920;border:1px solid #42617F;border-radius:6px;"
+            "padding:5px 8px;color:#EAF1FB;font-size:12px;selection-background-color:#2E6CA8;}"
+            "QFrame#groupPicker QLineEdit:focus{border:1px solid #6EA8E6;}"
+            "QListWidget#groupList{background:transparent;border:none;color:#D6DEEA;font-size:12px;outline:0;}"
+            "QListWidget#groupList::item{padding:4px 7px;border-radius:5px;}"
+            "QListWidget#groupList::item:hover{background:#2D3645;color:#FFFFFF;}"
+            "QListWidget#groupList::item:selected{background:#2F4E78;color:#FFFFFF;}")
+        self.edit.returnPressed.connect(self._commit_text)
+        self.list.itemClicked.connect(self._commit_item)
+        self._closed_sent = False
+
+    def show_at_anchor(self):
+        self.adjustSize()
+        pos = self._anchor.mapToGlobal(QPoint(0, self._anchor.height() + 4))
+        scr = self._anchor.screen()
+        if scr is not None:
+            av = scr.availableGeometry()
+            if pos.x() + self.width() > av.right():
+                pos.setX(max(av.left(), av.right() - self.width()))
+            if pos.y() + self.height() > av.bottom():
+                pos.setY(max(av.top(), self._anchor.mapToGlobal(QPoint(0, 0)).y() - self.height() - 4))
+        self.move(pos)
+        self.show()
+        self.edit.setFocus(Qt.PopupFocusReason)
+        self.edit.selectAll()
+
+    def _commit_text(self):
+        g = normalize_group_name(self.edit.text()) or "1"
+        self.chosen.emit(g)
+        self.close()
+
+    def _commit_item(self, item: QListWidgetItem):
+        g = normalize_group_name(str(item.data(Qt.UserRole) or "1")) or "1"
+        self.chosen.emit(g)
+        self.close()
+
+    def hideEvent(self, e):
+        if not self._closed_sent:
+            self._closed_sent = True
+            self.closed.emit()
+        super().hideEvent(e)
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.close()
+            e.accept()
+            return
+        super().keyPressEvent(e)
 
 
 class _DragHandle(QLabel):
@@ -226,12 +557,155 @@ class _RuleList(QWidget):
             self.orderChanged.emit()
 
 
+TRACK_MIME = "application/x-jianpu-track-row"
+
+
+class _TrackDragHandle(QLabel):
+    """音轨行左侧的拖动手柄（≡）：按住拖动调整音轨上下顺序。"""
+
+    def __init__(self, idx: int, parent=None):
+        super().__init__("≡", parent)
+        self._idx = idx
+        self._press_pos: QPoint | None = None
+        self.setFixedSize(17, 28)
+        self.setAlignment(Qt.AlignCenter)
+        self.setCursor(Qt.OpenHandCursor)
+        self.setStyleSheet("color:#B0B0B0;font-size:14px;font-weight:700;background:transparent;")
+        self.setToolTip("按住拖动，调整音轨的上下顺序（合唱总谱 / 多轨分行按此顺序排列）")
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._press_pos = e.position().toPoint()
+            self.setCursor(Qt.ClosedHandCursor)
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        self._press_pos = None
+        self.setCursor(Qt.OpenHandCursor)
+        super().mouseReleaseEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._press_pos is None or not (e.buttons() & Qt.LeftButton):
+            super().mouseMoveEvent(e)
+            return
+        if (e.position().toPoint() - self._press_pos).manhattanLength() < QApplication.startDragDistance():
+            return
+        drag = QDrag(self)
+        mime = QMimeData()
+        mime.setData(TRACK_MIME, str(self._idx).encode("utf-8"))
+        drag.setMimeData(mime)
+        row = self.parentWidget()
+        if row is not None:
+            pix = row.grab()
+            if pix.width() > 280:
+                pix = pix.scaledToWidth(280, Qt.SmoothTransformation)
+            drag.setPixmap(pix)
+            drag.setHotSpot(QPoint(18, min(24, pix.height() // 2)))
+        self._press_pos = None
+        drag.exec(Qt.MoveAction)
+        self.setCursor(Qt.OpenHandCursor)
+
+
+class TrackListWidget(QListWidget):
+    """支持拖拽手柄排序的音轨列表（发出 (源行, 插入位置) 信号，由主窗口重排并重建行控件）。"""
+    track_moved = Signal(int, int)
+    empty_menu_requested = Signal(object)   # 在列表空白处右键：发出全局坐标
+
+    def contextMenuEvent(self, e):
+        pos = e.pos()
+        if self.itemAt(pos) is None:
+            self.empty_menu_requested.emit(e.globalPos())
+            e.accept()
+            return
+        super().contextMenuEvent(e)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DropOnly)
+        self.setDropIndicatorShown(False)
+        self._indicator_y: int | None = None
+
+    def _drop_insert(self, pos: QPoint) -> int:
+        n = self.count()
+        if n == 0:
+            return 0
+        item = self.itemAt(pos)
+        if item is None:
+            last_rect = self.visualItemRect(self.item(n - 1))
+            return n if pos.y() > last_rect.center().y() else 0
+        r = self.visualItemRect(item)
+        row = self.row(item)
+        return row if pos.y() < r.center().y() else row + 1
+
+    def _indicator_pos(self, ins: int) -> int:
+        n = self.count()
+        if n == 0:
+            return 0
+        if ins <= 0:
+            return self.visualItemRect(self.item(0)).top()
+        if ins >= n:
+            return self.visualItemRect(self.item(n - 1)).bottom()
+        return self.visualItemRect(self.item(ins)).top()
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasFormat(TRACK_MIME):
+            e.setDropAction(Qt.MoveAction)
+            e.accept()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e):
+        if e.mimeData().hasFormat(TRACK_MIME):
+            pos = e.position().toPoint()
+            self._indicator_y = self._indicator_pos(self._drop_insert(pos))
+            self.viewport().update()
+            e.setDropAction(Qt.MoveAction)
+            e.accept()
+        else:
+            e.ignore()
+
+    def dragLeaveEvent(self, e):
+        self._indicator_y = None
+        self.viewport().update()
+        super().dragLeaveEvent(e)
+
+    def dropEvent(self, e):
+        self._indicator_y = None
+        self.viewport().update()
+        if not e.mimeData().hasFormat(TRACK_MIME):
+            super().dropEvent(e)
+            return
+        try:
+            src = int(bytes(e.mimeData().data(TRACK_MIME)).decode("utf-8"))
+        except Exception:
+            return
+        ins = self._drop_insert(e.position().toPoint())
+        e.setDropAction(Qt.MoveAction)
+        e.accept()
+        self.track_moved.emit(src, ins)
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if self._indicator_y is None:
+            return
+        p = QPainter(self.viewport())
+        pen = QPen(QColor("#818CF8"))
+        pen.setWidth(2)
+        p.setPen(pen)
+        y = int(self._indicator_y)
+        p.drawLine(4, y, self.viewport().width() - 4, y)
+        p.end()
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = create_qsettings()
         self.mode = str(self.settings.value("output/mode", "multi") or "multi")
-        if self.mode not in ("multi", "single", "choir"):
+        if self.mode not in ("multi", "single", "choir", "score"):
             self.mode = "multi"
         self.score: Score = Score()
         self.opts: RenderOptions = self._load_opts()
@@ -245,6 +719,9 @@ class MainWindow(QMainWindow):
         self._play_highlight = bool(self.settings.value("play/highlight", True, type=bool))
         self._play_autoscroll = bool(self.settings.value("play/autoscroll", True, type=bool))
         self._export_scale = float(self.settings.value(EXPORT_SCALE_KEY, 3.0) or 3.0)
+        self.custom_instruments = load_custom_instruments(self.settings)
+        self.player.custom_instruments = self.custom_instruments
+        self._paren_pending = None   # 右键“前奏括号”设定起点后暂存 (track_idx, start_beat)
 
         self._loading_opts = False
         self._loading_info = False
@@ -255,6 +732,8 @@ class MainWindow(QMainWindow):
         self._was_playing = False
         self._resume_beat = 0.0
         self._total_beats = 0.0
+        self._play_pos_sec = 0.0
+        self._total_sec = 0.0
         self._last_scroll_target = None
         self._rec_dialog: RecognizeDialog | None = None
         self._current_path: str | None = None
@@ -274,8 +753,27 @@ class MainWindow(QMainWindow):
         self._midi_rec_t0 = 0.0
         self._midi_rec_start_beat = 0.0
         self._midi_rec_events: list[tuple] = []       # 录制时尚未处理的 note 事件（用于停止时收尾）
+        # ---- 预览中键盘 / MIDI 直接输入简谱
+        self.entry_keys: dict = load_entry_keys(self.settings)
+        self._input_mode = False
+        self._entry_track_idx = 0
+        self._entry_cursor: Fraction = Fraction(0)
+        self._entry_last_note: int | None = None
+        self._entry_underlines = 0            # 待输入前缀：0 四分、1 八分（半拍）、2 十六分（1/4 拍）
+        self._entry_acc = ""                  # 待输入前缀：# 或 b
+        self._entry_undo: list[dict] = []
+        self._track_info_labels: list[tuple[int, QLabel]] = []
+        self._track_name_edits: list[tuple[int, QLineEdit]] = []
+        self._track_group_buttons: list[tuple[int, _GroupTagButton]] = []
+        self._group_popup: _GroupPickerPopup | None = None
+        self._left_panel_width = 354
+        self._right_scroll_width = 326
+        self._right_panel_width = 352
+        self._right_width_saved = 352
+        self._right_collapsed = False
 
         self.setWindowTitle(APP_NAME)
+        self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.resize(1440, 920)
         self.setMinimumSize(1100, 700)
         self.setAcceptDrops(True)
@@ -319,6 +817,11 @@ class MainWindow(QMainWindow):
                 self.restoreGeometry(geo)
             except Exception:
                 pass
+        try:
+            if bool(self.settings.value("view/right_collapsed", False, type=bool)):
+                QTimer.singleShot(0, lambda: self._set_right_collapsed(True, persist=False))
+        except Exception:
+            pass
 
     # ================================================================== 设置读写
     def _load_opts(self) -> RenderOptions:
@@ -339,8 +842,19 @@ class MainWindow(QMainWindow):
     # ================================================================== 界面搭建
     def _build_ui(self):
         central = QWidget()
+        central.setObjectName("centralRoot")
         self.setCentralWidget(central)
-        root = QHBoxLayout(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self._build_title_bar(outer)
+        self._build_main_toolbar(outer)
+
+        body = QWidget()
+        body.setObjectName("bodyRoot")
+        outer.addWidget(body, 1)
+        root = QHBoxLayout(body)
         root.setContentsMargins(10, 8, 10, 6)
         root.setSpacing(0)
 
@@ -355,7 +869,10 @@ class MainWindow(QMainWindow):
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setStretchFactor(2, 0)
-        self.splitter.setSizes([340, 746, 318])
+        lw = int(getattr(self, "_left_panel_width", 410) or 410)
+        rw = int(getattr(self, "_right_panel_width", 352) or 352)
+        self.splitter.setSizes([lw + 6, max(460, 1440 - lw - 6 - rw), rw])
+        self.splitter.splitterMoved.connect(lambda *_: self._sync_left_scroll_height())
 
         self.status = QStatusBar()
         self.setStatusBar(self.status)
@@ -363,6 +880,175 @@ class MainWindow(QMainWindow):
         self.lbl_counts.setObjectName("hint")
         self.status.addPermanentWidget(self.lbl_counts)
         self.status.showMessage("就绪")
+
+    def _build_title_bar(self, outer_layout: QVBoxLayout):
+        """单行标题栏：纯文字程序名 + 菜单栏 + 短分隔线 + 窗口控制（与深色界面同色调）。"""
+        bar = _TitleBar(self)
+        self.title_bar = bar
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        # v2.7.1：程序名去掉图标与蓝色高亮，字号/字重/颜色与菜单一致，垂直居中
+        brand = QLabel("简谱工坊")
+        brand.setObjectName("brandLabel")
+        brand.setFixedHeight(42)
+        brand.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        brand.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.brand_label = brand
+        lay.addWidget(brand)
+
+        self.title_menu_bar = QMenuBar(bar)
+        self.title_menu_bar.setObjectName("titleMenuBar")
+        self.title_menu_bar.setNativeMenuBar(False)
+        self.title_menu_bar.setFixedHeight(42)
+        self.title_menu_bar.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Expanding)
+        lay.addWidget(self.title_menu_bar, 0)
+
+        # 标题栏内菜单右侧的短竖线（普通分隔线，不贯穿整行；贯穿竖线在简谱每行头部）
+        sep = QFrame(bar)
+        sep.setObjectName("titleSep")
+        sep.setFixedSize(1, 20)
+        sep.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.title_sep = sep
+        lay.addSpacing(3)
+        lay.addWidget(sep)
+        lay.addSpacing(3)
+
+        lay.addStretch(1)
+        wc = QHBoxLayout()
+        wc.setContentsMargins(0, 0, 0, 0)
+        wc.setSpacing(0)
+        self.btn_win_min = self._make_win_btn("—", "winMinBtn", "最小化")
+        self.btn_win_max = self._make_win_btn("□", "winMaxBtn", "最大化")
+        self.btn_win_close = self._make_win_btn("✕", "winCloseBtn", "关闭")
+        self.btn_win_min.clicked.connect(self.showMinimized)
+        self.btn_win_max.clicked.connect(self._toggle_maximize)
+        self.btn_win_close.clicked.connect(self.close)
+        wc.addWidget(self.btn_win_min)
+        wc.addWidget(self.btn_win_max)
+        wc.addWidget(self.btn_win_close)
+        lay.addLayout(wc)
+        outer_layout.addWidget(bar)
+
+    def _build_main_toolbar(self, outer_layout: QVBoxLayout):
+        """功能按钮放回标题栏下方的独立工具栏行（原位置）。"""
+        tb = QToolBar("主功能", self)
+        tb.setObjectName("mainToolBar")
+        tb.setMovable(False)
+        tb.setFloatable(False)
+        tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        tb.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.main_toolbar = tb
+        outer_layout.addWidget(tb)
+
+    @staticmethod
+    def _make_win_btn(text: str, obj_name: str, tip: str) -> QPushButton:
+        b = QPushButton(text)
+        b.setObjectName(obj_name)
+        b.setFixedSize(44, 42)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setFocusPolicy(Qt.NoFocus)
+        b.setToolTip(tip)
+        return b
+
+    def _toggle_maximize(self):
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+        self._sync_window_buttons()
+
+    def _sync_window_buttons(self):
+        b = getattr(self, "btn_win_max", None)
+        if b is None:
+            return
+        m = self.isMaximized()
+        b.setText("❐" if m else "□")
+        b.setToolTip("还原" if m else "最大化")
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.WindowStateChange:
+            self._sync_window_buttons()
+        super().changeEvent(event)
+
+    def nativeEvent(self, eventType, message):
+        """无边框窗口的 5px 边缘缩放命中测试（Windows WM_NCHITTEST）。"""
+        try:
+            if sys.platform == "win32" and not self.isMaximized() and not self.isFullScreen():
+                addr = int(message)
+                if addr:
+                    from ctypes import wintypes
+                    msg = wintypes.MSG.from_address(addr)
+                    if msg.message == 0x0084:  # WM_NCHITTEST
+                        p = self.mapFromGlobal(QCursor.pos())
+                        w, h = self.width(), self.height()
+                        if 0 <= p.x() < w and 0 <= p.y() < h:
+                            bw = 5
+                            left = p.x() < bw
+                            right = p.x() >= w - bw
+                            top = p.y() < bw
+                            bottom = p.y() >= h - bw
+                            code = 0
+                            if top and left:
+                                code = 13      # HTTOPLEFT
+                            elif top and right:
+                                code = 14      # HTTOPRIGHT
+                            elif bottom and left:
+                                code = 16      # HTBOTTOMLEFT
+                            elif bottom and right:
+                                code = 17      # HTBOTTOMRIGHT
+                            elif left:
+                                code = 10      # HTLEFT
+                            elif right:
+                                code = 11      # HTRIGHT
+                            elif top:
+                                code = 12      # HTTOP
+                            elif bottom:
+                                code = 15      # HTBOTTOM
+                            if code:
+                                return True, code
+        except Exception:
+            pass
+        return super().nativeEvent(eventType, message)
+
+    def _toggle_right_panel(self):
+        self._set_right_collapsed(not getattr(self, "_right_collapsed", False))
+
+    def _set_right_collapsed(self, collapsed: bool, persist: bool = True):
+        """折叠/展开右侧外观栏：折叠后只留 26px 竖条，中间预览区自动变宽。"""
+        if not hasattr(self, "right_scroll"):
+            return
+        collapsed = bool(collapsed)
+        sizes = self.splitter.sizes()
+        if collapsed:
+            if len(sizes) >= 3 and sizes[2] > 40:
+                self._right_width_saved = int(sizes[2])
+            self.right_scroll.hide()
+            self.right_panel_wrap.setFixedWidth(26)
+            self.right_rail.set_collapsed(True)
+            if len(sizes) >= 3:
+                freed = max(0, sizes[2] - 26)
+                self.splitter.setSizes([sizes[0], sizes[1] + freed, 26])
+        else:
+            self.right_panel_wrap.setMinimumWidth(0)
+            self.right_panel_wrap.setMaximumWidth(16777215)
+            self.right_scroll.show()
+            self.right_rail.set_collapsed(False)
+            restore = int(getattr(self, "_right_width_saved", 0) or 0)
+            if restore < 280:
+                restore = int(getattr(self, "_right_panel_width", 352) or 352)
+            if len(sizes) >= 3:
+                delta = restore - sizes[2]
+                self.splitter.setSizes([sizes[0], max(420, sizes[1] - delta), restore])
+            else:
+                lw = int(getattr(self, "_left_panel_width", 410) or 410)
+                self.splitter.setSizes([lw + 6, max(460, 1440 - lw - 6 - restore), restore])
+        self._right_collapsed = collapsed
+        if persist:
+            try:
+                self.settings.setValue("view/right_collapsed", collapsed)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ 左侧
     def _scroll_panel(self, inner: QWidget, width: int) -> QScrollArea:
@@ -374,10 +1060,23 @@ class MainWindow(QMainWindow):
         sc.setFrameShape(QFrame.NoFrame)
         sc.setWidget(inner)
         sc.setMinimumWidth(width)
-        sc.setMaximumWidth(width + 50)
+        sc.setMaximumWidth(width + 80)
         sc.verticalScrollBar().setSingleStep(28)
         sc.setStyleSheet("QScrollArea{background:transparent;} QScrollArea>QWidget>QWidget{background:transparent;}")
         return sc
+
+    def _sync_left_scroll_height(self):
+        """让左侧滚动区内部控件的最小高度跟随当前布局与宽度（音轨数量变化时防止控件重叠）。"""
+        inner = getattr(self, "_left_inner", None)
+        if inner is None:
+            return
+        lay = inner.layout()
+        if lay is None:
+            return
+        inner.setMinimumHeight(0)
+        lay.activate()
+        h = inner.sizeHint().height() if inner.width() > 60 else lay.minimumSize().height()
+        inner.setMinimumHeight(max(h, lay.minimumSize().height()))
 
     def _build_left_panel(self) -> QWidget:
         inner = QWidget()
@@ -385,6 +1084,9 @@ class MainWindow(QMainWindow):
         v = QVBoxLayout(inner)
         v.setContentsMargins(2, 0, 6, 8)
         v.setSpacing(8)
+        # 音轨列表高度会随音轨数量动态变化；让滚动区的内部控件最小高度跟随布局，
+        # 否则音轨较多时列表会溢出并被后面的提示 / 按钮覆盖。
+        v.setSizeConstraint(QLayout.SetMinimumSize)
 
         # ---- 乐曲信息
         g_info = QGroupBox("乐曲信息")
@@ -400,6 +1102,17 @@ class MainWindow(QMainWindow):
         row_t.addWidget(lb_t)
         row_t.addWidget(self.title_edit, 1)
         fi.addLayout(row_t)
+
+        row_sub = QHBoxLayout()
+        lb_sub = QLabel("副标题")
+        lb_sub.setFixedWidth(40)
+        self.subtitle_edit = QLineEdit()
+        self.subtitle_edit.setPlaceholderText("如：合唱谱 / 片段 / 轻音乐（可留空）")
+        self.subtitle_edit.setClearButtonEnabled(True)
+        self.subtitle_edit.textEdited.connect(lambda _s: self._meta_timer.start())
+        row_sub.addWidget(lb_sub)
+        row_sub.addWidget(self.subtitle_edit, 1)
+        fi.addLayout(row_sub)
 
         row_a = QHBoxLayout()
         lb_a = QLabel("作者")
@@ -437,17 +1150,19 @@ class MainWindow(QMainWindow):
         fi.addLayout(row_m)
 
         row_b = QHBoxLayout()
-        lb_b = QLabel("速度")
+        lb_b = QLabel("曲速")
         lb_b.setFixedWidth(40)
-        self.bpm_spin = QDoubleSpinBox()
-        self.bpm_spin.setRange(20, 320)
-        self.bpm_spin.setDecimals(0)
-        self.bpm_spin.setSingleStep(1)
-        self.bpm_spin.setSuffix(" BPM")
-        self.bpm_spin.setKeyboardTracking(False)
-        self.bpm_spin.valueChanged.connect(lambda _v: self._meta_timer.start())
+        self.tempo_combo = QComboBox()
+        self.tempo_combo.setEditable(True)
+        self.tempo_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.tempo_combo.addItems(TEMPO_NUM_CHOICES + TEMPO_TEXT_CHOICES)
+        self.tempo_combo.setMaxVisibleItems(20)
+        self.tempo_combo.setToolTip("可直接输入数字速度（如 82、♩=82），或从下拉列表选择文字速度描述（如“柔情的”“如歌的慢板”）。\n选择文字描述时，表头只显示文字而不显示“♩=”，播放按对应建议速度进行。")
+        if self.tempo_combo.lineEdit() is not None:
+            self.tempo_combo.lineEdit().setPlaceholderText("输入 BPM 或选择文字描述")
+        self.tempo_combo.currentTextChanged.connect(self._on_tempo_combo_changed)
         row_b.addWidget(lb_b)
-        row_b.addWidget(self.bpm_spin, 1)
+        row_b.addWidget(self.tempo_combo, 1)
         fi.addLayout(row_b)
 
         row_l = QHBoxLayout()
@@ -466,14 +1181,22 @@ class MainWindow(QMainWindow):
         g_tr = QGroupBox("参与预览/播放/导出的音轨")
         ft = QVBoxLayout(g_tr)
         ft.setSpacing(6)
-        self.track_list = QListWidget()
+        self.track_list = TrackListWidget()
         self.track_list.setSelectionMode(QAbstractItemView.NoSelection)
         self.track_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.track_list.setMinimumHeight(132)
-        self.track_list.setMaximumHeight(232)
+        self.track_list.setMaximumHeight(360)
         self.track_list.setStyleSheet(
             "QListWidget{background:#1A1A1A;border:1px solid #2E2E2E;border-radius:0px;padding:2px;}")
+        self.track_list.track_moved.connect(self._on_track_reordered)
+        self.track_list.empty_menu_requested.connect(lambda gp: self._show_track_insert_menu(None, gp))
         ft.addWidget(self.track_list)
+        lb_tr_hint = QLabel("点击名称可重命名；拖动 ≡ 调顺序。点击“组别”胶囊可修改/选择组别；同组共用左侧括号，"
+                            "“括号”逐组选择（方括号/花括号/不括，默认不括），文字组名写在括号前（纯数字组名不显示）；"
+                            "右键音轨或列表空白处可插入新音轨。")
+        lb_tr_hint.setWordWrap(True)
+        lb_tr_hint.setStyleSheet("color:#8C8C8C;font-size:11px;background:transparent;")
+        ft.addWidget(lb_tr_hint)
         row_tb = QHBoxLayout()
         self.btn_all = QPushButton("全选")
         self.btn_all.setObjectName("ghost")
@@ -496,24 +1219,31 @@ class MainWindow(QMainWindow):
         fm.setSpacing(6)
         self.radio_multi = QRadioButton("多轨分行：每条勾选的音轨各自成谱")
         self.radio_single = QRadioButton("单轨合并：所选音轨合并为一个声部")
-        self.radio_choir = QRadioButton("合唱总谱：多声部纵向对齐（含声部标签与每轨歌词）")
-        self.radio_choir.setToolTip("合唱/合奏总谱排版：各声部在同一系统内纵向对齐，小节线贯穿对齐；每轨歌词排在该轨音符正下方，支持同一音轨多段歌词（音轨行“词”按钮右键切换段落）")
+        self.radio_choir = QRadioButton("合唱总谱：多声部纵向对齐（自动显隐发声声部）")
+        self.radio_choir.setToolTip("合唱/合奏总谱排版：各声部在同一系统内纵向对齐，小节线贯穿对齐；按小节检查是否有发声音符，自动隐藏整小节无音符的声部（齐唱转分轨）；每轨歌词排在该轨音符正下方")
+        self.radio_score = QRadioButton("总谱模式：多声部纵向对齐（固定显示全部声部）")
+        self.radio_score.setToolTip("普通乐器/合奏总谱排版：与合唱总谱一样多声部纵向对齐，但始终固定显示全部音轨，不启用“按发声自动显隐声部”；适合钢琴伴奏、器乐合奏等总谱")
         self._mode_group = QButtonGroup(self)
         self._mode_group.addButton(self.radio_multi)
         self._mode_group.addButton(self.radio_single)
         self._mode_group.addButton(self.radio_choir)
+        self._mode_group.addButton(self.radio_score)
         if self.mode == "single":
             self.radio_single.setChecked(True)
         elif self.mode == "choir":
             self.radio_choir.setChecked(True)
+        elif self.mode == "score":
+            self.radio_score.setChecked(True)
         else:
             self.radio_multi.setChecked(True)
         self.radio_multi.toggled.connect(self._on_mode_toggled)
         self.radio_single.toggled.connect(self._on_mode_toggled)
         self.radio_choir.toggled.connect(self._on_mode_toggled)
+        self.radio_score.toggled.connect(self._on_mode_toggled)
         fm.addWidget(self.radio_multi)
         fm.addWidget(self.radio_single)
         fm.addWidget(self.radio_choir)
+        fm.addWidget(self.radio_score)
         v.addWidget(g_mode)
 
         # ---- 节奏自动对齐（模糊处理）
@@ -610,7 +1340,19 @@ class MainWindow(QMainWindow):
         tip.setStyleSheet("padding:2px 4px;")
         v.addWidget(tip)
         v.addStretch(1)
-        return self._scroll_panel(inner, 330)
+        self._left_inner = inner
+        # 按内容实际所需宽度设置默认宽度：打开即完整显示全部控件，无需手动拉伸左侧栏
+        try:
+            inner.ensurePolished()
+            lay = inner.layout()
+            if lay is not None:
+                lay.activate()
+            need = max(int(inner.sizeHint().width()), int(inner.minimumSizeHint().width()))
+            # 预留竖直滚动条与组框内边距
+            self._left_panel_width = max(360, min(500, need + 30))
+        except Exception:
+            self._left_panel_width = 410
+        return self._scroll_panel(inner, self._left_panel_width)
 
     # ------------------------------------------------------------------ 中间
     def _build_center_panel(self) -> QWidget:
@@ -621,6 +1363,8 @@ class MainWindow(QMainWindow):
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
+        # 去掉 Fusion 在标签栏顶部绘制的白色基线（选中标签以外那条亮白横线）
+        self.tabs.tabBar().setDrawBase(False)
         v.addWidget(self.tabs, 1)
 
         # ---------- Tab 1：预览
@@ -635,15 +1379,50 @@ class MainWindow(QMainWindow):
         self.scroll.setStyleSheet("QScrollArea{background:#1B1B1B;border:1px solid #2E2E2E;} QScrollArea>QWidget>QWidget{background:#1B1B1B;}")
         self.canvas = PreviewCanvas()
         self.canvas.symbol_clicked.connect(self._on_symbol_clicked)
+        self.canvas.symbol_context_menu.connect(self._on_preview_symbol_context_menu)
         self.canvas.zoom_requested.connect(self._on_canvas_zoom_wheel)
         self.canvas.measure_resized.connect(self._on_measure_resized)
         self.canvas.measure_reset.connect(self._on_measure_reset)
         self.canvas.lyric_edit_committed.connect(self._on_lyrics_committed)
         self.canvas.lyric_edit_cancelled.connect(self._on_lyrics_cancelled)
+        self.canvas.lyric_zone_context_menu.connect(self._on_lyric_zone_context_menu)
         self.scroll.setWidget(self.canvas)
         self.scroll.verticalScrollBar().valueChanged.connect(self._on_scroll)
         self.scroll.viewport().installEventFilter(self)
+        self.canvas.installEventFilter(self)
         vp.addWidget(self.scroll, 1)
+
+        # ---- 预览底栏（上）：键盘 / MIDI 直接输入简谱
+        ebar = QHBoxLayout()
+        ebar.setContentsMargins(4, 2, 4, 0)
+        ebar.setSpacing(6)
+        self.btn_kb_input = QPushButton("⌨ 键盘输入")
+        self.btn_kb_input.setCheckable(True)
+        self.btn_kb_input.setToolTip(
+            "开启后直接在下方简谱预览里用电脑键盘或 MIDI 键盘输入简谱（点击曲谱任意处让画布获得焦点）。\n"
+            "数字 1-7 输入四分音符；0 为休止；- 半拍；= 四分之一拍；空格为前音加附点时值；\n"
+            "Ctrl+3 / Ctrl+5 / Ctrl+7 包裹最近 3/5/7 个音为连音；' / , 升降八度；# / b 升降号。\n"
+            "所有按键均可在“设置 → 简谱输入按键”中自定义并保存。")
+        self.btn_kb_input.toggled.connect(self._on_kb_input_toggled)
+        ebar.addWidget(self.btn_kb_input)
+        lb_it = QLabel("输入到")
+        lb_it.setObjectName("hint")
+        ebar.addWidget(lb_it)
+        self.input_track_combo = QComboBox()
+        self.input_track_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.input_track_combo.setMinimumContentsLength(7)
+        self.input_track_combo.setMinimumWidth(104)
+        self.input_track_combo.setToolTip("选择键盘 / MIDI 键盘输入要写入哪条音轨（新音从该音轨末尾继续追加）")
+        self.input_track_combo.currentIndexChanged.connect(self._on_input_track_changed)
+        ebar.addWidget(self.input_track_combo)
+        self.lbl_entry_state = QLabel("")
+        self.lbl_entry_state.setObjectName("hint")
+        self.lbl_entry_state.setMinimumWidth(0)
+        self.lbl_entry_state.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_entry_state.setStyleSheet("color:#9AA3B2;font-size:12px;")
+        ebar.addWidget(self.lbl_entry_state, 1)
+        vp.addLayout(ebar)
+        self._sync_entry_track_combo()
 
         bar = QHBoxLayout()
         bar.setContentsMargins(4, 0, 4, 0)
@@ -687,6 +1466,7 @@ class MainWindow(QMainWindow):
         lb_syn.setObjectName("hint")
         row.addWidget(lb_syn)
         vt.addLayout(row)
+        vt.addWidget(self._build_symbol_palette())
         self.text_edit = QPlainTextEdit()
         f = QFont("Microsoft YaHei UI")
         f.setPointSizeF(10.5)
@@ -820,6 +1600,72 @@ class MainWindow(QMainWindow):
         return w
 
     # ------------------------------------------------------------------ 右侧（外观）
+    def _build_symbol_palette(self) -> QWidget:
+        """简谱文本页的“辅助记号一览”：按装饰音 / 奏法变音时值 / 结构括号分组，点击插入或套用到当前音符。"""
+        panel = QFrame()
+        panel.setObjectName("palettePanel")
+        panel.setStyleSheet(
+            "QFrame#palettePanel{background:#1B1D24;border:1px solid #2E2E2E;}"
+            "QFrame#palettePanel QLabel{background:transparent;color:#B8C0D8;font-size:12px;}")
+        pv = QVBoxLayout(panel)
+        pv.setContentsMargins(8, 5, 8, 6)
+        pv.setSpacing(5)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        lb_title = QLabel("辅助记号一览")
+        lb_title.setStyleSheet("font-weight:600;color:#C7D2FE;font-size:12px;background:transparent;")
+        lb_hint = QLabel("光标停在音符上或选中音符后点击即可插入/套用；支持 Ctrl+Z 撤销")
+        lb_hint.setObjectName("hint")
+        lb_hint.setStyleSheet("color:#8E96AA;font-size:11px;background:transparent;")
+        head.addWidget(lb_title)
+        head.addWidget(lb_hint, 1)
+        pv.addLayout(head)
+        # 四组记号全部平铺展示，无需切换下拉：与 MuseScore / Sibelius 的符号面板一样一眼可见、一键插入
+        self.palette_scroll = QScrollArea()
+        self.palette_scroll.setWidgetResizable(True)
+        self.palette_scroll.setFrameShape(QFrame.NoFrame)
+        self.palette_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.palette_scroll.setStyleSheet(
+            "QScrollArea{background:transparent;border:none;}"
+            "QScrollArea>QWidget>QWidget{background:transparent;}")
+        body = QWidget()
+        body.setStyleSheet("background:transparent;")
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(0, 0, 2, 0)
+        bl.setSpacing(5)
+        btn_qss = ("QToolButton{background:#232631;border:1px solid #34384A;color:#DDE2F2;"
+                   "font-size:11px;padding:0px;border-radius:0px;}"
+                   "QToolButton:hover{background:#2C3556;border-color:#4F46E5;color:#FFFFFF;}"
+                   "QToolButton:pressed{background:#4F46E5;border-color:#4F46E5;color:#FFFFFF;}")
+        n_cols = 9
+        self.palette_buttons: list[QToolButton] = []
+        for cname, items in PALETTE_GROUPS:
+            sec = QLabel(f"{cname}（{len(items)}）")
+            sec.setStyleSheet("color:#A5B4FC;font-size:11px;font-weight:600;background:transparent;"
+                              "border-bottom:1px solid #34384A;padding:1px 0 2px 0;")
+            bl.addWidget(sec)
+            grid = QGridLayout()
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setSpacing(3)
+            for idx, (act, sym, label, tip) in enumerate(items):
+                b = QToolButton()
+                b.setText(f"{sym}\n{label}")
+                b.setToolTip(f"{label} — {tip}\n点击插到简谱文本光标处，或套用到光标所在/选中的音符")
+                b.setFixedSize(52, 38)
+                b.setStyleSheet(btn_qss)
+                b.clicked.connect(lambda _checked=False, a=act: self._palette_apply(a))
+                grid.addWidget(b, idx // n_cols, idx % n_cols)
+                self.palette_buttons.append(b)
+            grid.setColumnStretch(n_cols, 1)
+            bl.addLayout(grid)
+        self.palette_scroll.setWidget(body)
+        try:
+            self.palette_scroll.setFixedHeight(int(body.sizeHint().height()) + 2)
+        except Exception:
+            self.palette_scroll.setFixedHeight(392)
+        pv.addWidget(self.palette_scroll)
+        return panel
+
     def _build_right_panel(self) -> QWidget:
         inner = QWidget()
         v = QVBoxLayout(inner)
@@ -924,7 +1770,29 @@ class MainWindow(QMainWindow):
         v.addStretch(1)
 
         self._sync_opts_widgets()
-        return self._scroll_panel(inner, 300)
+        # 默认宽度按内容实测计算：内部控件完整显示，无需手动向右拉伸；右侧另留 26px 折叠条
+        inner.ensurePolished()
+        try:
+            v.activate()
+            need = max(inner.sizeHint().width(), inner.minimumSizeHint().width(), v.minimumSize().width())
+        except Exception:
+            need = 304
+        self._right_scroll_width = max(320, int(need) + 28)   # + 滚动条 12 + 内边距/余量
+        self._right_panel_width = self._right_scroll_width + 26
+        self._right_width_saved = self._right_panel_width
+        self.right_scroll = self._scroll_panel(inner, self._right_scroll_width)
+        self.right_inner = inner
+        wrap = QWidget()
+        wrap.setObjectName("rightDock")
+        hl = QHBoxLayout(wrap)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(0)
+        self.right_rail = _SideCollapseRail(wrap)
+        self.right_rail.toggled.connect(self._toggle_right_panel)
+        hl.addWidget(self.right_rail)
+        hl.addWidget(self.right_scroll, 1)
+        self.right_panel_wrap = wrap
+        return wrap
 
     def _slider_row(self, title: str, lo: int, hi: int, val: int, unit: str,
                     key: str = "", percent: bool = False):
@@ -958,7 +1826,6 @@ class MainWindow(QMainWindow):
         "pad_last": ("曲尾补 0", "曲尾最后一小节时值不足时，用休止符 0 补足为完整小节"),
         "spacing": ("音符间距", "音符间距系数（0.80×~4.20×）：1.62× 为参考简谱标准——每小节默认约占版心宽度 1/3"),
         "duration": ("时值间距", "只作用于非标准音符（4/4 拍为四分以外的音符，x/8 拍为八分以外的音符）：100% 严格按拍成比例，0% 与标准拍等宽，调高按幂次压缩短音符间距；附点音符在其基础间距后再追加一半间距，标准拍音符间距始终不变"),
-        "acc_float": ("升降号浮标", "与调号格式一致：升降号缩小字号写在音符左上方，落在音符间距中，不占用音符长度（取消勾选则按普通字号写在音符左侧并占据长度）"),
         "spacing_model": ("间距模型", "参考谱·近似均匀：数字间视觉间距大体均匀，仅按相邻较短时值略作区分，附点音与补足拍子的短音紧接（默认）；按拍比例·最小字距：时值越长周期越大但保留舒适最小字距，小节自动加宽统一"),
         "fix_measure": ("固定小节长度", "开启后所有小节统一为指定长度；单位为字号 S 的倍数（1 S ≈ 一个数字字高），例如 10.5 表示每小节宽 10.5 个字高"),
         "balance": ("小节均衡", "各小节统一到同一宽度，尽量保证全曲小节长度均一；固定小节长度 / 每行小节数开启时以它们的目标宽度为准"),
@@ -986,7 +1853,6 @@ class MainWindow(QMainWindow):
             "pad_last": o.pad_last_measure,
             "spacing": o.note_spacing_on,
             "duration": o.duration_spacing,
-            "acc_float": o.accidental_float,
             "spacing_model": o.spacing_model_on,
             "fix_measure": o.fix_measure_on,
             "balance": o.balance_measures,
@@ -1065,7 +1931,7 @@ class MainWindow(QMainWindow):
             cbx = QComboBox()
             cbx.addItem("参考谱·近似均匀", "reference")
             cbx.addItem("按拍比例·最小字距", "beat")
-            cbx.setFixedWidth(132)
+            cbx.setFixedWidth(150)
             cbx.setCurrentIndex(1 if str(o.spacing_model) == "beat" else 0)
             cbx.setToolTip("参考谱·近似均匀：数字间视觉间距大体均匀（推荐）；按拍比例·最小字距：严格按拍比例同时保证最小字距、小节自动加宽")
             cbx.currentIndexChanged.connect(lambda idx, _c=cbx: self._set_opt("spacing_model", _c.itemData(idx) or "reference"))
@@ -1081,7 +1947,7 @@ class MainWindow(QMainWindow):
             sp.setRange(4.0, 40.0)
             sp.setDecimals(1)
             sp.setSingleStep(0.5)
-            sp.setFixedWidth(58)
+            sp.setFixedWidth(84)
             sp.setValue(float(o.fix_measure_s))
             sp.setKeyboardTracking(False)
             sp.setEnabled(bool(o.fix_measure_on))
@@ -1107,7 +1973,7 @@ class MainWindow(QMainWindow):
         elif rid == "mpl":
             sp = QSpinBox()
             sp.setRange(1, 16)
-            sp.setFixedWidth(52)
+            sp.setFixedWidth(74)
             v = int(o.measures_per_line or 0)
             sp.setValue(v if v > 0 else 3)
             sp.setEnabled(v > 0)
@@ -1119,7 +1985,7 @@ class MainWindow(QMainWindow):
         elif rid == "rest_other":
             cbx = QComboBox()
             cbx.addItems(["标 0", "空白"])
-            cbx.setFixedWidth(62)
+            cbx.setFixedWidth(74)
             cbx.setCurrentIndex(1 if o.other_track_rest == "blank" else 0)
             cbx.currentIndexChanged.connect(lambda idx: self._set_opt("other_track_rest", "blank" if idx == 1 else "zero"))
             hl.addWidget(cbx)
@@ -1137,7 +2003,7 @@ class MainWindow(QMainWindow):
                 s.setRange(6.0, 40.0)
                 s.setDecimals(0)
                 s.setSingleStep(1.0)
-                s.setFixedWidth(46)
+                s.setFixedWidth(54)
                 s.setValue(float(val))
                 s.setKeyboardTracking(False)
                 s.setToolTip(tip)
@@ -1179,7 +2045,7 @@ class MainWindow(QMainWindow):
             sp.setRange(0.040, 0.150)
             sp.setSingleStep(0.005)
             sp.setDecimals(3)
-            sp.setFixedWidth(66)
+            sp.setFixedWidth(76)
             sp.setValue(float(o.underline_thickness))
             sp.setKeyboardTracking(False)
             sp.valueChanged.connect(lambda val: self._set_opt("underline_thickness", float(val)))
@@ -1191,7 +2057,7 @@ class MainWindow(QMainWindow):
             sp.setRange(0.60, 1.60)
             sp.setSingleStep(0.05)
             sp.setDecimals(2)
-            sp.setFixedWidth(60)
+            sp.setFixedWidth(70)
             sp.setValue(float(o.dot_size))
             sp.setKeyboardTracking(False)
             sp.valueChanged.connect(lambda val: self._set_opt("dot_size", float(val)))
@@ -1224,8 +2090,6 @@ class MainWindow(QMainWindow):
             elif rid == "duration":
                 o.duration_spacing = on
                 self.sl_dur.setEnabled(on)
-            elif rid == "acc_float":
-                o.accidental_float = on
             elif rid == "spacing_model":
                 o.spacing_model_on = on
                 if hasattr(self, "spacing_model_combo"):
@@ -1332,6 +2196,11 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 动作 / 菜单 / 工具栏
     def _build_actions(self):
+        self.act_new_blank = QAction("新建简谱", self)
+        self.act_new_blank.setShortcut(QKeySequence("Ctrl+N"))
+        self.act_new_blank.setToolTip("新建空白简谱（Ctrl+N）：1 条“旋律”音轨、1=C、4/4、速度 90，预置 4 个空白小节并开启键盘 / MIDI 直接输入")
+        self.act_new_blank.triggered.connect(self.new_blank_score)
+
         self.act_open_midi = QAction("打开 MIDI", self)
         self.act_open_midi.setShortcut(QKeySequence("Ctrl+O"))
         self.act_open_midi.setToolTip("打开 MIDI 文件并转换为简谱（Ctrl+O）")
@@ -1384,12 +2253,14 @@ class MainWindow(QMainWindow):
         self.addAction(self.act_play)
         self.act_stop = QAction("停止", self)
         self.act_stop.setShortcut(QKeySequence("Esc"))
-        self.act_stop.triggered.connect(self._stop_playback)
+        self.act_stop.triggered.connect(self._on_esc_pressed)
         self.addAction(self.act_stop)
 
-        # ---------- 菜单栏
-        mb = self.menuBar()
-        m_file = mb.addMenu("文件(&F)")
+        # ---------- 标题栏内菜单
+        mb = self.title_menu_bar
+        m_file = mb.addMenu("文件")
+        m_file.addAction(self.act_new_blank)
+        m_file.addSeparator()
         m_file.addAction(self.act_open_midi)
         m_file.addAction(self.act_open_text)
         m_file.addAction(self.act_recognize)
@@ -1405,7 +2276,7 @@ class MainWindow(QMainWindow):
         m_file.addSeparator()
         m_file.addAction(self.act_quit)
 
-        m_edit = mb.addMenu("编辑(&E)")
+        m_edit = mb.addMenu("编辑")
         m_edit.addAction(self.act_apply_text)
         a_regen = QAction("从当前乐谱重新生成简谱文本", self)
         a_regen.triggered.connect(self._on_regen_text)
@@ -1413,14 +2284,14 @@ class MainWindow(QMainWindow):
         m_edit.addSeparator()
         m_edit.addAction(self.act_settings)
 
-        m_play = mb.addMenu("播放(&P)")
+        m_play = mb.addMenu("播放")
         m_play.addAction(self.act_play)
         m_play.addAction(self.act_stop)
         a_rew = QAction("回到开头", self)
         a_rew.triggered.connect(self._rewind)
         m_play.addAction(a_rew)
 
-        m_view = mb.addMenu("视图(&V)")
+        m_view = mb.addMenu("视图")
         for z in ("适应宽度", "100%", "125%", "150%"):
             a = QAction(f"缩放 {z}", self)
             a.triggered.connect(lambda _c=False, zz=z: self.zoom_combo.setCurrentText(zz))
@@ -1431,43 +2302,41 @@ class MainWindow(QMainWindow):
         a_txt = QAction("切换到简谱文本", self)
         a_txt.triggered.connect(lambda: self.tabs.setCurrentIndex(1))
         m_view.addAction(a_txt)
+        m_view.addSeparator()
+        self.act_toggle_right = QAction("折叠 / 展开右侧外观栏", self)
+        self.act_toggle_right.triggered.connect(self._toggle_right_panel)
+        m_view.addAction(self.act_toggle_right)
 
-        m_help = mb.addMenu("帮助(&H)")
+        m_help = mb.addMenu("帮助")
         m_help.addAction(self.act_help)
         m_help.addAction(self.act_about)
 
-        # ---------- 工具栏
-        tb = QToolBar("主工具栏")
-        tb.setMovable(False)
-        tb.setFloatable(False)
-        tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        # ---------- 标题栏下方的独立功能工具栏（v2.7.1：放回原位置）
+        tb = self.main_toolbar
+        tb.clear()
         tb.setContextMenuPolicy(Qt.PreventContextMenu)
-        self.addToolBar(Qt.TopToolBarArea, tb)
-        brand = QLabel("  ♪ 简谱工坊 ")
-        brand.setStyleSheet(f"font-size:15px;font-weight:700;color:{ACCENT};padding:0 10px 0 4px;")
-        tb.addWidget(brand)
+        tb.addAction(self.act_new_blank)
         tb.addSeparator()
         tb.addAction(self.act_open_midi)
         tb.addAction(self.act_open_text)
         tb.addAction(self.act_recognize)
         tb.addSeparator()
         btn_exp = QToolButton()
+        btn_exp.setObjectName("titleExportBtn")
         btn_exp.setText("导出 ▾")
         btn_exp.setToolTip("导出简谱图片、PDF、SVG、MIDI 或文本")
         btn_exp.setToolButtonStyle(Qt.ToolButtonTextOnly)
         btn_exp.setPopupMode(QToolButton.InstantPopup)
+        btn_exp.setFocusPolicy(Qt.NoFocus)
         menu_exp = QMenu(btn_exp)
         for a in (self.act_export_png, self.act_export_pdf, self.act_export_svg, self.act_export_midi, self.act_export_text):
             menu_exp.addAction(a)
         btn_exp.setMenu(menu_exp)
+        self.btn_title_export = btn_exp
         tb.addWidget(btn_exp)
         tb.addSeparator()
         tb.addAction(self.act_settings)
         tb.addAction(self.act_help)
-        spacer = QWidget()
-        from PySide6.QtWidgets import QSizePolicy
-        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        tb.addWidget(spacer)
 
     # ================================================================== 事件过滤（缩放 / 居中）
     def eventFilter(self, obj, event):
@@ -1477,6 +2346,9 @@ class MainWindow(QMainWindow):
                     QTimer.singleShot(0, self._apply_zoom)
             elif obj is self.scroll.viewport() and event.type() == QEvent.MouseButtonDblClick:
                 pass
+            elif obj is getattr(self, "canvas", None) and event.type() == QEvent.KeyPress:
+                if self._input_mode and self._handle_entry_key(event):
+                    return True
         except Exception:
             pass
         return super().eventFilter(obj, event)
@@ -1486,7 +2358,11 @@ class MainWindow(QMainWindow):
         self._loading_info = True
         try:
             self.title_edit.setText(self.score.title or "")
+            self.subtitle_edit.setText(getattr(self.score, "subtitle", "") or "")
             self.author_edit.setText(self.score.author or "")
+            # 长标题 / 副标题横向显示开头而非末尾（QLineEdit 设置文本后光标默认在末尾会滚动到尾部）
+            for _ed in (self.title_edit, self.subtitle_edit, self.author_edit):
+                _ed.setCursorPosition(0)
             idx = 0
             for i, (_lab, t, f) in enumerate(KEY_CHOICES):
                 if t == self.score.tonic % 12 and bool(f) == bool(self.score.use_flats):
@@ -1499,9 +2375,16 @@ class MainWindow(QMainWindow):
                 self.time_combo.addItem(ts)
                 j = self.time_combo.findText(ts)
             self.time_combo.setCurrentIndex(j)
-            self.bpm_spin.setValue(max(20.0, min(320.0, float(self.score.bpm or 96))))
+            tempo_txt = (getattr(self.score, "tempo_text", "") or "").strip()
+            bpm_val = max(20.0, min(320.0, float(self.score.bpm or 96)))
+            self.tempo_combo.setCurrentText(tempo_txt if tempo_txt else f"♩={bpm_val:g}")
         finally:
             self._loading_info = False
+
+    def _on_tempo_combo_changed(self, _text: str):
+        if self._loading_info:
+            return
+        self._meta_timer.start()
 
     def _on_key_combo_changed(self, idx: int):
         if self._loading_info or self._loading_opts or idx < 0 or idx >= len(KEY_CHOICES):
@@ -1519,6 +2402,7 @@ class MainWindow(QMainWindow):
         self._meta_timer.stop()
         sc = self.score
         title = self.title_edit.text().strip() or "未命名乐曲"
+        subtitle = self.subtitle_edit.text().strip()
         author = self.author_edit.text().strip()
         idx = self.key_combo.currentIndex()
         tonic, use_flats = sc.tonic, sc.use_flats
@@ -1531,80 +2415,536 @@ class MainWindow(QMainWindow):
             a, b = int(m.group(1)), int(m.group(2))
             if 1 <= a <= 16 and b in (1, 2, 4, 8, 16):
                 tn, td = a, b
-        bpm = float(self.bpm_spin.value())
-        if (title == sc.title and author == sc.author and tonic == sc.tonic and use_flats == sc.use_flats
-                and tn == sc.time_num and td == sc.time_den and abs(bpm - float(sc.bpm)) < 1e-6):
+        bpm, tempo_text = _parse_tempo_input(self.tempo_combo.currentText(), sc.bpm)
+        if (title == sc.title and subtitle == getattr(sc, "subtitle", "") and author == sc.author
+                and tonic == sc.tonic and use_flats == sc.use_flats
+                and tn == sc.time_num and td == sc.time_den
+                and abs(bpm - float(sc.bpm)) < 1e-6
+                and tempo_text == (getattr(sc, "tempo_text", "") or "")):
             return
         if self.player.playing:
             self._stop_playback()
-        sc.title, sc.author = title, author
+        sc.title, sc.author, sc.subtitle = title, author, subtitle
         sc.tonic, sc.use_flats = tonic, use_flats
         sc.time_num, sc.time_den = tn, td
         sc.bpm = bpm
+        sc.tempo_text = tempo_text
         self._apply_opts_and_relayout(rebuild_text=True)
         self._update_transport_idle()
 
     # ================================================================== 音轨列表
     def _rebuild_track_list(self):
         self._track_rebuilding = True
+        self._track_info_labels = []
+        self._track_name_edits = []
+        self._track_group_buttons = []
+        self._track_instrument_combos = []
         try:
             self.track_list.clear()
+            row_btn_qss = ("QPushButton{background:#242424;border:1px solid #454545;color:#C8C8C8;"
+                           "border-radius:3px;font-size:12px;font-weight:600;padding:0px;}"
+                           "QPushButton:hover{border-color:#818CF8;color:#FFFFFF;}"
+                           "QPushButton:pressed{background:#4F46E5;color:#FFFFFF;}")
+            combo_qss = ("QComboBox{background:#222222;border:1px solid #3D3D3D;border-radius:3px;"
+                         "color:#D6D6D6;font-size:11px;padding:1px 4px;min-height:20px;}"
+                         "QComboBox:hover{border-color:#818CF8;}"
+                         "QComboBox::drop-down{border:none;width:16px;}")
+            # 组别候选项：数字 1-4 + 谱面中已有的文字组名（保持出现顺序）
+            cand_groups: list[str] = [str(k) for k in range(1, 5)]
+            for t in self.score.tracks:
+                g = normalize_group_name(getattr(t, "group", "1"))
+                if g not in cand_groups:
+                    cand_groups.append(g)
             for i, t in enumerate(self.score.tracks):
                 item = QListWidgetItem()
-                item.setSizeHint(QSize(0, 54))
+                item.setSizeHint(QSize(0, 96))
                 self.track_list.addItem(item)
                 row = QWidget()
-                h = QHBoxLayout(row)
-                h.setContentsMargins(6, 4, 4, 4)
-                h.setSpacing(8)
+                from PySide6.QtWidgets import QSizePolicy
+                vr = QVBoxLayout(row)
+                vr.setContentsMargins(2, 4, 4, 4)
+                vr.setSpacing(3)
+                h = QHBoxLayout()
+                h.setContentsMargins(0, 0, 0, 0)
+                h.setSpacing(4)
+                handle = _TrackDragHandle(i)
                 cb = QCheckBox()
                 cb.setChecked(bool(t.selected))
                 cb.setToolTip("勾选后参与预览、播放与导出")
                 cb.stateChanged.connect(lambda st, idx=i: self._on_track_check(idx, st))
-                vb = QVBoxLayout()
-                vb.setSpacing(0)
-                vb.setContentsMargins(0, 0, 0, 0)
-                lb_name = QLabel(t.name or f"音轨 {i + 1}")
-                lb_name.setStyleSheet("font-weight:600;color:#E6E6E6;font-size:13px;background:transparent;")
-                beats = float(t.end)
-                lb_info = QLabel(f"{t.instrument_name} · {len(t.notes)} 个音符 · {beats:g} 拍")
-                lb_info.setObjectName("hint")
-                lb_info.setStyleSheet("color:#9A9A9A;font-size:11px;background:transparent;")
-                vb.addWidget(lb_name)
-                vb.addWidget(lb_info)
+                # 音轨名：可直接点击编辑（回车 / 失焦提交，留空恢复默认名）
+                ed_name = QLineEdit(t.name or f"音轨 {i + 1}")
+                ed_name.setFrame(False)
+                ed_name.setMinimumWidth(60)
+                ed_name.setMaxLength(40)
+                ed_name.setStyleSheet(
+                    "QLineEdit{background:transparent;border:1px solid transparent;border-radius:2px;"
+                    "color:#E6E6E6;font-size:13px;font-weight:600;padding:1px 3px;}"
+                    "QLineEdit:hover{border-color:#3A3A3A;background:#1F1F1F;}"
+                    "QLineEdit:focus{border-color:#818CF8;background:#202020;}")
+                ed_name.setToolTip("点击修改音轨名称，回车确认；留空恢复默认名")
+                ed_name.editingFinished.connect(lambda idx=i, ed=ed_name: self._on_track_name_edited(idx, ed))
+                self._track_name_edits.append((i, ed_name))
                 btn_lyr = QPushButton("词")
-                btn_lyr.setObjectName("ghost")
                 btn_lyr.setFixedSize(28, 28)
-                btn_lyr.setToolTip("左键：单独编辑该音轨第 1 段歌词（在预览曲谱中该轨音符正下方逐音输入；双击歌词格可一音多字）\n右键：选择第 2/3 段歌词（同一音轨多段词上下排列）或清空本轨歌词")
+                btn_lyr.setCursor(Qt.PointingHandCursor)
+                btn_lyr.setStyleSheet(row_btn_qss)
+                btn_lyr.setToolTip("左键：行内编辑第 1 段歌词（逐音输入，Tab 留空）\n右键：编辑已有各段歌词 / 新增歌词通道 / 清空本轨歌词\n也可在预览中音符下方右键 →“插入歌词”新增下一段歌词通道")
                 btn_lyr.clicked.connect(lambda _c=False, idx=i: self._edit_lyrics(idx, 0))
                 btn_lyr.setContextMenuPolicy(Qt.CustomContextMenu)
                 btn_lyr.customContextMenuRequested.connect(
                     lambda pos, idx=i, b=btn_lyr: self._show_lyric_verse_menu(idx, b.mapToGlobal(pos)))
                 btn_prev = QPushButton("▶")
-                btn_prev.setObjectName("ghost")
                 btn_prev.setFixedSize(28, 28)
+                btn_prev.setCursor(Qt.PointingHandCursor)
+                btn_prev.setStyleSheet(row_btn_qss)
                 btn_prev.setToolTip("试听该音轨的音色")
                 btn_prev.clicked.connect(lambda _c=False, idx=i: self._preview_track(idx))
+                h.addWidget(handle)
                 h.addWidget(cb)
-                h.addLayout(vb, 1)
+                h.addWidget(ed_name, 1)
                 h.addWidget(btn_lyr)
                 h.addWidget(btn_prev)
+                vr.addLayout(h)
+                # 第二行：组别胶囊标签（点击弹出选择/编辑）+ 括号（方括号 / 花括号 / 不括，默认不括）
+                h2 = QHBoxLayout()
+                h2.setContentsMargins(21, 0, 0, 0)
+                h2.setSpacing(6)
+                lb_g = QLabel("组别")
+                lb_g.setStyleSheet("color:#8C8C8C;font-size:11px;background:transparent;")
+                gval = normalize_group_name(getattr(t, "group", "1"))
+                gbtn = _GroupTagButton(gval)
+                gbtn.clicked.connect(lambda _c=False, idx=i, b=gbtn: self._show_group_picker(idx, b))
+                self._track_group_buttons.append((i, gbtn))
+                lb_b = QLabel("括号")
+                lb_b.setStyleSheet("color:#8C8C8C;font-size:11px;background:transparent;")
+                bcombo = QComboBox()
+                bcombo.addItem("方括号", "square")
+                bcombo.addItem("花括号", "brace")
+                bcombo.addItem("不括", "none")
+                bcombo.setStyleSheet(combo_qss)
+                bcombo.setFixedWidth(86)
+                bcombo.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+                _eff_st = str(getattr(t, "bracket_style", "") or "none")
+                if _eff_st not in ("square", "brace", "none"):
+                    _eff_st = "none"
+                _bi = bcombo.findData(_eff_st)
+                bcombo.setCurrentIndex(_bi if _bi >= 0 else bcombo.findData("none"))
+                bcombo.setToolTip("该组在合唱总谱左侧的系统括号样式：不括（默认）/ 方括号 / 花括号。\n同一组内所有音轨自动同步为同一种括号；不再有全局默认括号")
+                bcombo.activated.connect(lambda _ix, idx=i, cb=bcombo: self._on_track_bracket_style_combo(idx, cb))
+                h2.addWidget(lb_g)
+                h2.addWidget(gbtn)
+                h2.addStretch(1)
+                h2.addWidget(lb_b)
+                h2.addWidget(bcombo)
+                vr.addLayout(h2)
                 row.setStyleSheet("background:transparent;")
+                row.setContextMenuPolicy(Qt.CustomContextMenu)
+                row.customContextMenuRequested.connect(
+                    lambda pos, idx=i, w=row: self._show_track_insert_menu(idx, w.mapToGlobal(pos)))
                 self.track_list.setItemWidget(item, row)
+                beats = float(t.end)
+                # 第三行：MIDI 音色选择（默认跟随音源；也可选内置 GM 128 音色/自定义音色库）+ 音符/拍数信息
+                h3 = QHBoxLayout()
+                h3.setContentsMargins(21, 0, 0, 0)
+                h3.setSpacing(5)
+                icombo = QComboBox()
+                icombo.setStyleSheet(combo_qss)
+                icombo.setFixedHeight(22)
+                icombo.setMinimumWidth(86)
+                icombo.setMaximumWidth(142)
+                icombo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                if t.is_drum:
+                    icombo.addItem("打击乐鼓组", "drum")
+                    icombo.setEnabled(False)
+                    icombo.setToolTip("打击乐轨固定使用第 10 通道（MIDI 打击乐）")
+                else:
+                    icombo.addItem("跟随音源（默认）", "auto")
+                    for ent in self.custom_instruments:
+                        nm_c = str(ent.get("name", "") or "").strip()
+                        if nm_c:
+                            icombo.addItem(f"自定义 · {nm_c}", "custom:" + nm_c)
+                    icombo.insertSeparator(icombo.count())
+                    for pi, nmsg in enumerate(GM_NAMES_ZH):
+                        icombo.addItem(f"GM {pi:03d} {nmsg}", f"gm:{pi}")
+                    mode_i = str(getattr(t, "instrument_mode", "auto") or "auto")
+                    if mode_i == "gm":
+                        ii = icombo.findData(f"gm:{int(getattr(t, 'program', 0) or 0)}")
+                    elif mode_i == "custom":
+                        cnm = str(getattr(t, "instrument_custom", "") or "").strip()
+                        ii = icombo.findData("custom:" + cnm)
+                        if ii < 0 and cnm:
+                            icombo.addItem(f"自定义 · {cnm}（未在音色库）", "custom:" + cnm)
+                            ii = icombo.count() - 1
+                    else:
+                        ii = 0
+                    icombo.setCurrentIndex(ii if ii >= 0 else 0)
+                    icombo.setToolTip("该音轨播放/试听的 MIDI 音色：\n"
+                                      "· 跟随音源（默认）：不发送 Program Change，由当前音源/宿主决定音色\n"
+                                      "· 内置 GM 128 音色：播放时发送 Program Change\n"
+                                      "· 自定义音色库：发送可选 Bank Select + Program Change（在“设置 → MIDI 音色”维护）")
+                    icombo.activated.connect(lambda _ix, idx=i, cb=icombo: self._on_track_instrument_combo(idx, cb))
+                self._track_instrument_combos.append((i, icombo))
+                lb_info = QLabel(f"{len(t.notes)} 个音符 · {beats:g} 拍")
+                lb_info.setObjectName("hint")
+                lb_info.setStyleSheet("color:#9A9A9A;font-size:11px;background:transparent;")
+                lb_info.setToolTip(f"{t.instrument_name} · {len(t.notes)} 个音符 · {beats:g} 拍")
+                h3.addWidget(icombo, 1)
+                h3.addWidget(lb_info, 0)
+                vr.addLayout(h3)
+                self._track_info_labels.append((i, lb_info))
         finally:
             self._track_rebuilding = False
-        # 列表高度随音轨数量自适应（不留下大片空白）
+        # 列表高度随音轨数量自适应（不留下大片空白，四轨可完整显示）
         n = len(self.score.tracks)
-        h = max(64, min(244, n * 58 + 10))
+        h = max(100, min(430, n * 97 + 10))
         self.track_list.setMinimumHeight(h)
         self.track_list.setMaximumHeight(h)
+        self._sync_left_scroll_height()
+        QTimer.singleShot(0, self._sync_left_scroll_height)
         self._update_track_count_label()
         if hasattr(self, "midi_track_combo"):
             self._sync_midi_track_combo()
+        self._sync_entry_track_combo()
+        self._update_entry_bar_state()
+
+    def _refresh_track_info_labels(self):
+        """只刷新音轨行信息文本（输入音符时避免重建整个列表导致焦点/编辑状态丢失）。"""
+        for i, lb in self._track_info_labels:
+            if 0 <= i < len(self.score.tracks):
+                t = self.score.tracks[i]
+                try:
+                    txt = f"{len(t.notes)} 个音符 · {float(t.end):g} 拍"
+                    lb.setText(txt)
+                    lb.setToolTip(f"{t.instrument_name} · {len(t.notes)} 个音符 · {float(t.end):g} 拍")
+                except Exception:
+                    pass
+
+    def _on_track_instrument_combo(self, idx: int, combo: QComboBox):
+        """音轨行音色下拉切换：跟随音源 / 内置 GM 音色 / 自定义音色库条目。"""
+        if self._track_rebuilding or not (0 <= idx < len(self.score.tracks)):
+            return
+        tr = self.score.tracks[idx]
+        data = str(combo.currentData() or "auto")
+        if data == "auto":
+            tr.instrument_mode = "auto"
+            tr.instrument_custom = ""
+        elif data.startswith("gm:"):
+            try:
+                p = max(0, min(127, int(data.split(":", 1)[1])))
+            except Exception:
+                p = 0
+            tr.instrument_mode = "gm"
+            tr.program = p
+            tr.instrument_custom = ""
+        elif data.startswith("custom:"):
+            tr.instrument_mode = "custom"
+            tr.instrument_custom = data.split(":", 1)[1]
+        self._refresh_track_info_labels()
+        self._apply_opts_and_relayout(rebuild_text=True)
+        self.status.showMessage(f"音轨「{tr.name}」音色：{tr.instrument_label}", 3500)
+
+    def _track_for_preview_box(self, box) -> int:
+        """预览音符盒子 → 预览中该音符归属的音轨（优先用于所在排版组）。"""
+        lay = getattr(self, "_last_layout", None)
+        gi = int(getattr(box, "group", -1) or -1)
+        srcs: list[int] = []
+        if lay is not None and 0 <= gi < len(getattr(lay, "groups", [])):
+            try:
+                srcs = [int(x) for x in (lay.groups[gi].sources or [])]
+            except Exception:
+                srcs = []
+        if len(srcs) == 1 and 0 <= srcs[0] < len(self.score.tracks):
+            return srcs[0]
+        # 单轨合并模式下多个音轨叠写到同一谱表：优先找与该音符同起音的来源音轨
+        sym = getattr(box, "sym", None)
+        st = getattr(sym, "start", None)
+        if sym is not None and st is not None:
+            for per_tone in (getattr(sym, "tone_src", None) or []):
+                for gidx, nidx in (per_tone or []):
+                    if 0 <= gidx < len(self.score.tracks):
+                        tr_g = self.score.tracks[gidx]
+                        if 0 <= nidx < len(tr_g.notes):
+                            nt = tr_g.notes[nidx]
+                            if nt.start == st and not getattr(nt, "grace", False):
+                                return gidx
+        for s in srcs:
+            if 0 <= s < len(self.score.tracks):
+                return s
+        return -1
+
+    def _fill_lyric_channel_menu(self, menu: QMenu, track_idx: int):
+        """向菜单填入音轨歌词通道操作：插入歌词（新增通道）、逐段行内编辑、删除末段、清空。"""
+        if not (0 <= track_idx < len(self.score.tracks)):
+            return
+        tr = self.score.tracks[track_idx]
+        cnt = tr.lyric_verse_count() if hasattr(tr, "lyric_verse_count") else 1
+        hdr = menu.addAction(f"歌词通道 · 音轨「{tr.name}」（已有 {cnt} 段）")
+        hdr.setEnabled(False)
+        menu.addSeparator()
+        act_ins = menu.addAction(f"插入歌词（新增第 {cnt + 1} 段歌词通道）")
+        act_ins.triggered.connect(lambda _c=False, idx=track_idx: self._insert_lyric_channel(idx))
+        menu.addSeparator()
+        for v in range(cnt):
+            act = menu.addAction(f"编辑第 {v + 1} 段歌词" + ("（主歌词）" if v == 0 else ""))
+            act.triggered.connect(lambda _c=False, idx=track_idx, vv=v: self._edit_lyrics(idx, vv))
+        if cnt > 1:
+            menu.addSeparator()
+            act_del = menu.addAction(f"删除第 {cnt} 段歌词通道")
+            act_del.triggered.connect(lambda _c=False, idx=track_idx: self._remove_last_lyric_channel(idx))
+        menu.addSeparator()
+        act_clr = menu.addAction("清空本轨全部歌词")
+        act_clr.triggered.connect(lambda _c=False, idx=track_idx: self._clear_track_lyrics(idx))
+
+    def _insert_lyric_channel(self, track_idx: int):
+        """为指定音轨插入一条新的歌词通道，并立即像编辑第 1 段一样进入行内逐音编辑。"""
+        if not (0 <= track_idx < len(self.score.tracks)):
+            return
+        tr = self.score.tracks[track_idx]
+        if not tr.notes:
+            self.status.showMessage("该音轨没有音符，无法插入歌词通道", 3000)
+            return
+        try:
+            if hasattr(self.canvas, "lyric_editing") and self.canvas.lyric_editing():
+                self.canvas.finish_lyric_edit(commit=True)
+        except Exception:
+            pass
+        cur = tr.lyric_verse_count() if hasattr(tr, "lyric_verse_count") else 1
+        new_verse = max(1, cur)
+        tr.lyric_channels = new_verse + 1
+        changed_sel = False
+        if not tr.selected:
+            tr.selected = True
+            changed_sel = True
+        if changed_sel:
+            self._rebuild_track_list()
+        self._apply_opts_and_relayout(rebuild_text=True)
+        self._edit_lyrics(track_idx, new_verse)
+        self.status.showMessage(
+            f"已为音轨「{tr.name}」插入歌词通道：第 {new_verse + 1} 段（共 {tr.lyric_channels} 段），"
+            f"请像第 1 段一样逐音输入；Enter 完成", 7000)
+
+    def _remove_last_lyric_channel(self, track_idx: int):
+        if not (0 <= track_idx < len(self.score.tracks)):
+            return
+        tr = self.score.tracks[track_idx]
+        cnt = tr.lyric_verse_count() if hasattr(tr, "lyric_verse_count") else 1
+        if cnt <= 1:
+            self.status.showMessage("该音轨只有第 1 段歌词通道，不能继续删除", 3000)
+            return
+        try:
+            if hasattr(self.canvas, "lyric_editing") and self.canvas.lyric_editing():
+                self.canvas.finish_lyric_edit(commit=True)
+        except Exception:
+            pass
+        last = cnt - 1
+        keep = max(0, last - 1)
+        for nt in tr.notes:
+            if len(nt.verse_lyrics) > keep:
+                nt.verse_lyrics = nt.verse_lyrics[:keep]
+        tr.lyric_channels = cnt - 1
+        self._apply_opts_and_relayout(rebuild_text=True)
+        self.status.showMessage(f"已删除音轨「{tr.name}」第 {cnt} 段歌词通道（剩余 {cnt - 1} 段）", 3500)
+
+    def _on_lyric_zone_context_menu(self, box, global_pos):
+        """右键音符下方歌词区：为该音符所属音轨插入新歌词通道或编辑已有通道。"""
+        ti = self._track_for_preview_box(box)
+        if not (0 <= ti < len(self.score.tracks)):
+            return
+        tr = self.score.tracks[ti]
+        menu = QMenu(self)
+        cnt = tr.lyric_verse_count() if hasattr(tr, "lyric_verse_count") else 1
+        act_ins = menu.addAction(f"插入歌词（为音轨「{tr.name}」新增第 {cnt + 1} 段通道）")
+        act_ins.triggered.connect(lambda _c=False, idx=ti: self._insert_lyric_channel(idx))
+        menu.addSeparator()
+        for v in range(cnt):
+            act = menu.addAction(f"编辑第 {v + 1} 段歌词" + ("（主歌词）" if v == 0 else ""))
+            act.triggered.connect(lambda _c=False, idx=ti, vv=v: self._edit_lyrics(idx, vv))
+        if cnt > 1:
+            menu.addSeparator()
+            act_del = menu.addAction(f"删除第 {cnt} 段歌词通道")
+            act_del.triggered.connect(lambda _c=False, idx=ti: self._remove_last_lyric_channel(idx))
+        menu.addSeparator()
+        act_clr = menu.addAction("清空本轨全部歌词")
+        act_clr.triggered.connect(lambda _c=False, idx=ti: self._clear_track_lyrics(idx))
+        menu.exec(global_pos)
+
+    def _on_track_name_edited(self, idx: int, edit: QLineEdit):
+        if self._track_rebuilding or not (0 <= idx < len(self.score.tracks)):
+            return
+        tr = self.score.tracks[idx]
+        new = (edit.text() or "").strip() or f"音轨 {idx + 1}"
+        edit.setText(new)
+        if new == tr.name:
+            return
+        if self.player.playing or self._was_playing:
+            self._stop_playback()
+        tr.name = new
+        self._sync_entry_track_combo()
+        if hasattr(self, "midi_track_combo"):
+            self._sync_midi_track_combo()
+        self._apply_opts_and_relayout(rebuild_text=True)
+        self.status.showMessage(f"音轨已重命名为「{new}」", 2500)
+
+    def _show_group_picker(self, idx: int, btn: _GroupTagButton):
+        if self._track_rebuilding or not (0 <= idx < len(self.score.tracks)):
+            return
+        if self._group_popup is not None:
+            try:
+                self._group_popup.close()
+            except Exception:
+                pass
+            self._group_popup = None
+        cur = normalize_group_name(getattr(self.score.tracks[idx], "group", "1"))
+        cands: list[str] = [str(k) for k in range(1, 5)]
+        for t in self.score.tracks:
+            g = normalize_group_name(getattr(t, "group", "1"))
+            if g not in cands:
+                cands.append(g)
+        if cur not in cands:
+            cands.append(cur)
+        popup = _GroupPickerPopup(cur, cands, btn)
+        popup.chosen.connect(lambda g, i=idx: self._set_track_group(i, g))
+        popup.closed.connect(self._on_group_popup_closed)
+        self._group_popup = popup
+        popup.show_at_anchor()
+
+    def _on_group_popup_closed(self):
+        self._group_popup = None
+
+    def _on_track_group_committed(self, idx: int, combo: QComboBox):
+        """兼容旧测试/旧调用：把可编辑下拉框的文本交给组别胶囊的提交逻辑。"""
+        if self._track_rebuilding or not (0 <= idx < len(self.score.tracks)):
+            return
+        new = normalize_group_name(combo.currentText()) or "1"
+        try:
+            combo.blockSignals(True)
+            combo.setCurrentText(new)
+        finally:
+            combo.blockSignals(False)
+        self._set_track_group(idx, new)
+
+    def _set_track_group(self, idx: int, text: str):
+        """修改音轨组别：加入已有组则继承该组括号样式；新组默认不括。"""
+        if self._track_rebuilding or not (0 <= idx < len(self.score.tracks)):
+            return
+        tr = self.score.tracks[idx]
+        new = normalize_group_name(text) or "1"
+        old = normalize_group_name(getattr(tr, "group", "1"))
+        if new == old:
+            for j, b in self._track_group_buttons:
+                if j == idx:
+                    b.set_group(new)
+            return
+        if self.player.playing or self._was_playing:
+            self._stop_playback()
+        siblings = [t for j, t in enumerate(self.score.tracks)
+                    if j != idx and normalize_group_name(getattr(t, "group", "1")) == new]
+        if siblings:
+            # 加入已有组：继承该组当前括号样式（没有显式样式则视为不括）
+            explicit = next((str(t.bracket_style) for t in siblings
+                             if str(getattr(t, "bracket_style", "") or "none") in ("square", "brace", "none")), "none")
+            for t in siblings:
+                t.bracket_style = explicit
+            tr.bracket_style = explicit
+        else:
+            # 新组默认不括
+            tr.bracket_style = "none"
+        tr.group = new
+        self._apply_opts_and_relayout(rebuild_text=True)
+        # 候选列表与同组其他行的括号显示需刷新（延迟到信号返回后重建，避免销毁发送者）
+        QTimer.singleShot(0, self._rebuild_track_list)
+        g_label = new if group_is_text(new) else f"组 {new}（纯数字组名不在谱面显示）"
+        self.status.showMessage(f"音轨「{tr.name}」归入组别：{g_label}", 3000)
+
+    def _on_track_bracket_style_combo(self, idx: int, combo: QComboBox):
+        if self._track_rebuilding or not (0 <= idx < len(self.score.tracks)):
+            return
+        style = str(combo.currentData() or "none")
+        if style not in ("square", "brace", "none"):
+            return
+        tr = self.score.tracks[idx]
+        g = normalize_group_name(getattr(tr, "group", "1"))
+        members = [t for t in self.score.tracks if normalize_group_name(getattr(t, "group", "1")) == g]
+        changed = False
+        for t in members:
+            if str(getattr(t, "bracket_style", "") or "none") != style:
+                t.bracket_style = style
+                changed = True
+        if not changed:
+            return
+        self._apply_opts_and_relayout(rebuild_text=True)
+        QTimer.singleShot(0, self._rebuild_track_list)
+        cn = {"square": "方括号", "brace": "花括号", "none": "不括"}[style]
+        self.status.showMessage(
+            f"组别「{g if group_is_text(g) else g}」：括号样式已同步为“{cn}”（{len(members)} 条音轨）", 3000)
+
+    def _unique_track_name(self) -> str:
+        existing = {(t.name or "").strip() for t in self.score.tracks}
+        k = len(self.score.tracks) + 1
+        while f"音轨 {k}" in existing:
+            k += 1
+        return f"音轨 {k}"
+
+    def _next_new_group_name(self) -> str:
+        used = {normalize_group_name(getattr(t, "group", "1")) for t in self.score.tracks}
+        k = 1
+        while str(k) in used:
+            k += 1
+        return str(k)
+
+    def _show_track_insert_menu(self, idx: int | None, global_pos):
+        menu = QMenu(self)
+        act_above = act_below = None
+        if idx is not None and 0 <= idx < len(self.score.tracks):
+            act_above = menu.addAction("在上方插入新音轨（同组）")
+            act_below = menu.addAction("在下方插入新音轨（同组）")
+            menu.addSeparator()
+        act_end = menu.addAction("在末尾插入新音轨（新组）")
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        if chosen is act_above and idx is not None:
+            self._insert_new_track("above", ref_idx=idx, new_group=False)
+        elif chosen is act_below and idx is not None:
+            self._insert_new_track("below", ref_idx=idx, new_group=False)
+        elif chosen is act_end:
+            self._insert_new_track("end", ref_idx=None, new_group=True)
+
+    def _insert_new_track(self, where: str = "end", ref_idx: int | None = None, new_group: bool = True):
+        """在指定位置插入一条空白新音轨：可同组插入（沿用组别与括号样式）或在末尾新建一个组。"""
+        if self.player.playing or self._was_playing:
+            self._stop_playback()
+        if new_group or ref_idx is None or not (0 <= ref_idx < len(self.score.tracks)):
+            pos = len(self.score.tracks)
+            g = self._next_new_group_name()
+            style = "none"
+        else:
+            pos = ref_idx if where == "above" else ref_idx + 1
+            ref = self.score.tracks[ref_idx]
+            g = normalize_group_name(getattr(ref, "group", "1"))
+            style = str(getattr(ref, "bracket_style", "") or "none")
+            if style not in ("square", "brace", "none"):
+                style = "none"
+        tr = Track(name=self._unique_track_name(), program=0, notes=[], selected=True,
+                   group=g, bracket_style=style)
+        self._clear_selection(clear_beat=False)
+        self.score.tracks.insert(pos, tr)
+        self._entry_track_idx = pos
+        if self._input_mode:
+            self._reset_entry_session()
+        self._rebuild_track_list()
+        self._apply_opts_and_relayout(rebuild_text=True)
+        self._update_entry_bar_state()
+        if self._input_mode:
+            QTimer.singleShot(0, lambda: self.canvas.setFocus(Qt.OtherFocusReason))
+        self.status.showMessage(
+            f"已插入新音轨「{tr.name}」（第 {pos + 1} 位，组别 {g}）"
+            + ("，可继续输入简谱" if self._input_mode else ""), 3500)
 
     def _update_track_count_label(self):
         n = len(self.score.tracks)
-        k = sum(1 for t in self.score.tracks if t.selected and t.notes)
+        k = sum(1 for t in self.score.tracks if getattr(t, "selected", False))
         self.lbl_track_count.setText(f"已选 {k} / {n}")
 
     def _on_track_check(self, idx: int, state: int):
@@ -1614,6 +2954,35 @@ class MainWindow(QMainWindow):
             checked = (state == Qt.Checked.value if hasattr(Qt.Checked, "value") else int(state) == 2)
             self.score.tracks[idx].selected = bool(checked)
             self._on_tracks_changed()
+
+    def _on_track_bracket_toggle(self, idx: int, checked: bool):
+        if self._track_rebuilding:
+            return
+        if 0 <= idx < len(self.score.tracks):
+            self.score.tracks[idx].bracket = bool(checked)
+            if self.player.playing or self._was_playing:
+                self._stop_playback()
+            self._apply_opts_and_relayout(rebuild_text=False)
+            self.status.showMessage(
+                f"音轨「{self.score.tracks[idx].name}」：{'已括入合唱总谱系统括号' if checked else '不括入系统括号'}",
+                2500)
+
+    def _on_track_reordered(self, src: int, insert_at: int):
+        n = len(self.score.tracks)
+        if src < 0 or src >= n or n <= 1:
+            return
+        dst = insert_at - 1 if src < insert_at else insert_at
+        dst = max(0, min(n - 1, dst))
+        if dst == src:
+            return
+        if self.player.playing or self._was_playing:
+            self._stop_playback()
+        self._clear_selection(clear_beat=False)
+        tr = self.score.tracks.pop(src)
+        self.score.tracks.insert(dst, tr)
+        self._rebuild_track_list()
+        self._apply_opts_and_relayout(rebuild_text=True)
+        self.status.showMessage(f"已调整音轨顺序：「{tr.name}」移到第 {dst + 1} 位", 3000)
 
     def _set_all_tracks(self, on: bool):
         if not self.score.tracks:
@@ -1641,22 +3010,43 @@ class MainWindow(QMainWindow):
         self._apply_opts_and_relayout(rebuild_text=True)
         self._update_transport_idle()
 
+    def _preview_kwargs(self, tr: Track | None) -> dict:
+        """根据音轨 v2.7.4 音色/端口/通道设置生成试听/实时发声参数。"""
+        if tr is None:
+            return {"program": 0, "send_program": True, "bank_msb": -1, "bank_lsb": -1,
+                    "port": "", "channel": None}
+        res = resolve_instrument(tr, self.custom_instruments)
+        ch = int(getattr(tr, "midi_channel", -1) or -1)
+        return {
+            "program": int(res.get("program", 0) or 0),
+            "send_program": bool(res.get("send_program", False)) and not tr.is_drum,
+            "bank_msb": int(res.get("bank_msb", -1)),
+            "bank_lsb": int(res.get("bank_lsb", -1)),
+            "port": str(getattr(tr, "midi_port", "") or ""),
+            "channel": ch if 0 <= ch <= 15 else None,
+        }
+
     def _preview_track(self, idx: int):
         if not (0 <= idx < len(self.score.tracks)):
             return
         t = self.score.tracks[idx]
+        kw = self._preview_kwargs(t)
         if t.is_drum:
-            self.player.preview_note(0, 38, is_drum=True)
+            self.player.preview_note(0, 38, is_drum=True, port=kw["port"], channel=kw["channel"])
         else:
             pitch = tonic_base_midi(self.score.tonic) + 12
-            self.player.preview_note(t.program, min(127, pitch), velocity=100)
-        self.status.showMessage(f"试听音轨「{t.name}」：{t.instrument_name}", 3000)
+            self.player.preview_note(kw["program"], min(127, pitch), velocity=100,
+                                     send_program=kw["send_program"], bank_msb=kw["bank_msb"],
+                                     bank_lsb=kw["bank_lsb"], port=kw["port"], channel=kw["channel"])
+        self.status.showMessage(f"试听音轨「{t.name}」：{t.instrument_label}", 3000)
 
     # ================================================================== 输出模式
     def _on_mode_toggled(self, checked: bool):
         if self._loading_opts:
             return
-        if self.radio_choir.isChecked():
+        if self.radio_score.isChecked():
+            new_mode = "score"
+        elif self.radio_choir.isChecked():
             new_mode = "choir"
         elif self.radio_multi.isChecked():
             new_mode = "multi"
@@ -1670,7 +3060,8 @@ class MainWindow(QMainWindow):
         self.mode = new_mode
         self.settings.setValue("output/mode", self.mode)
         self._apply_opts_and_relayout(rebuild_text=True)
-        _mode_name = {"multi": "多轨分行", "single": "单轨合并", "choir": "合唱总谱"}.get(self.mode, self.mode)
+        _mode_name = {"multi": "多轨分行", "single": "单轨合并", "choir": "合唱总谱（自动显隐声部）",
+                      "score": "总谱模式（固定显示全部声部）"}.get(self.mode, self.mode)
         self.status.showMessage("输出方式：" + _mode_name, 3000)
 
     # ================================================================== 外观设置槽
@@ -1750,9 +3141,8 @@ class MainWindow(QMainWindow):
         self.lbl_counts.setText(f"{len(sel)} 条音轨 · {n_notes} 个音符 · {self._page_count} 页　")
 
     def _update_window_title(self):
-        title = self.score.title or "未命名乐曲"
-        kl = key_label(self.score.tonic, self.score.use_flats)
-        self.setWindowTitle(f"{APP_NAME} — {title}（{kl} · {self.score.time_num}/{self.score.time_den} · ♩={self.score.bpm:g}）")
+        # 单行标题栏只保留程序名；乐曲标题/调号/速度等信息不写入窗口标题（任务栏也只显示“简谱工坊”）
+        self.setWindowTitle(APP_NAME)
 
     # ------------------------------------------------------------------ 缩放 / 滚动
     def _on_zoom_changed(self, text: str):
@@ -1779,23 +3169,11 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 歌词 / 手动拉伸
     def _show_lyric_verse_menu(self, track_idx: int, global_pos):
-        """音轨“词”按钮右键菜单：选择编辑第 N 段歌词或清空本轨全部歌词。"""
+        """音轨“词”按钮右键菜单：插入新歌词通道、编辑已有各段歌词或清空本轨歌词。"""
         if not (0 <= track_idx < len(self.score.tracks)):
             return
-        tr = self.score.tracks[track_idx]
-        max_v = 1
-        for nt in tr.notes:
-            try:
-                max_v = max(max_v, len(nt.all_lyrics()))
-            except Exception:
-                pass
         menu = QMenu(self)
-        for v in range(max(3, max_v + 1)):
-            act = menu.addAction(f"编辑第 {v + 1} 段歌词" + ("（主歌词）" if v == 0 else ""))
-            act.triggered.connect(lambda _c=False, idx=track_idx, vv=v: self._edit_lyrics(idx, vv))
-        menu.addSeparator()
-        act_clr = menu.addAction("清空本轨全部歌词")
-        act_clr.triggered.connect(lambda _c=False, idx=track_idx: self._clear_track_lyrics(idx))
+        self._fill_lyric_channel_menu(menu, track_idx)
         menu.exec(global_pos)
 
     def _clear_track_lyrics(self, track_idx: int):
@@ -1805,6 +3183,7 @@ class MainWindow(QMainWindow):
         for nt in tr.notes:
             nt.lyric = ""
             nt.verse_lyrics = []
+        tr.lyric_channels = 1
         self._apply_opts_and_relayout(rebuild_text=True)
         self.status.showMessage(f"已清空音轨「{tr.name}」的全部歌词", 3000)
 
@@ -1884,8 +3263,9 @@ class MainWindow(QMainWindow):
                     tr2 = self.score.tracks[j]
                     if not tr2.selected or not tr2.notes:
                         continue
-                    nv = max((len(nt.all_lyrics()) if hasattr(nt, "all_lyrics") else 1
-                              for nt in tr2.notes if not getattr(nt, "grace", False) and nt.dur > 0), default=1)
+                    nv = tr2.lyric_verse_count() if hasattr(tr2, "lyric_verse_count") else max(
+                        (len(nt.all_lyrics()) if hasattr(nt, "all_lyrics") else 1
+                         for nt in tr2.notes if not getattr(nt, "grace", False) and nt.dur > 0), default=1)
                     if nv > 0 and any((nt.all_lyrics()[0] if hasattr(nt, "all_lyrics") else getattr(nt, "lyric", "")) or
                                       len(nt.all_lyrics()) > 1 for nt in tr2.notes
                                       if not getattr(nt, "grace", False) and nt.dur > 0):
@@ -1921,6 +3301,10 @@ class MainWindow(QMainWindow):
         if not (0 <= ti < len(self.score.tracks)):
             return
         tr = self.score.tracks[ti]
+        try:
+            tr.lyric_channels = max(int(getattr(tr, "lyric_channels", 1) or 1), verse + 1)
+        except Exception:
+            tr.lyric_channels = verse + 1
         groups: dict = {}
         for nt in tr.notes:
             if getattr(nt, "grace", False) or nt.dur <= 0:
@@ -2077,6 +3461,220 @@ class MainWindow(QMainWindow):
         self.lbl_text_status.setText(msg)
         self.lbl_text_status.setStyleSheet("color:#DC2626;font-size:12px;" if error else "color:#0E9F6E;font-size:12px;")
 
+    # ------------------------------------------------------------------ 辅助记号一览：插入 / 套用
+    @staticmethod
+    def _palette_is_note_token(tok: str) -> bool:
+        t = (tok or "").strip()
+        if not t or len(t) > 160:
+            return False
+        if ":" in t or "：" in t or t.startswith("@") or t in ("|", "||:", ":||", "(", ")", "-", "—", "–"):
+            return False
+        if " " in t:
+            if not (t.startswith("[") and t.endswith("]")):
+                return False
+        if not re.search(r"[1-7]", t):
+            return False
+        return bool(re.fullmatch(r"[\^#b0-7\[\]\s,.'_~*.!>\-↑↓↗↘wWxXtTuU/\\lL]+", t))
+
+    @staticmethod
+    def _palette_split_note(tok: str):
+        """把音符记号拆为 (前倚音前缀^l?, 主体, 后续记号)。"""
+        t = (tok or "").strip()
+        m = re.match(r"^(\^[lL]?)?(\[[^\]]+\]|[#b]?[0-7][',]*)(.*)$", t)
+        if not m:
+            return "", t, ""
+        return m.group(1) or "", m.group(2), m.group(3) or ""
+
+    def _palette_status(self, label: str):
+        self._set_text_status(f"已插入/套用：{label}（可直接修改数字；Ctrl+Z 撤销）")
+
+    def _palette_apply(self, action: str):
+        """辅助记号面板点击入口：按文本光标所在/选中的音符智能套用，或在光标处插入模板。"""
+        te = self.text_edit
+        text = te.toPlainText()
+        cur = te.textCursor()
+        has_sel = cur.hasSelection()
+        if has_sel:
+            t_start, t_end = cur.selectionStart(), cur.selectionEnd()
+            tok_raw = text[t_start:t_end]
+        else:
+            pos = cur.position()
+            blk = cur.block()
+            blk_start = blk.position()
+            btxt = blk.text()
+            col = max(0, min(len(btxt), pos - blk_start))
+            l = col
+            r = col
+            while l > 0 and not btxt[l - 1].isspace():
+                l -= 1
+            while r < len(btxt) and not btxt[r].isspace():
+                r += 1
+            if l == r:
+                tok_raw = ""
+                t_start = t_end = pos
+            else:
+                tok_raw = btxt[l:r]
+                t_start = blk_start + l
+                t_end = blk_start + r
+        tok = tok_raw.strip()
+        note_ok = self._palette_is_note_token(tok)
+
+        def replace_range(a: int, b: int, new_text: str, sel_rel=None, sel_len: int = 0):
+            c = te.textCursor()
+            c.setPosition(a)
+            c.setPosition(b, QTextCursor.KeepAnchor)
+            c.insertText(new_text)
+            if sel_rel is not None:
+                sa = a + sel_rel
+                c.setPosition(sa)
+                c.setPosition(sa + sel_len, QTextCursor.KeepAnchor)
+            te.setTextCursor(c)
+            te.setFocus()
+
+        def insert_smart(ins: str, sel_rel_in_tpl=None, sel_len: int = 0):
+            base_pos = cur.position()
+            if has_sel or note_ok:
+                base_pos = t_end
+            doc = te.toPlainText()
+            before = doc[:base_pos]
+            after = doc[base_pos:]
+            lead = "" if (not before or before[-1].isspace()) else " "
+            trail = "" if (not after or after[0].isspace()) else " "
+            full = lead + ins + trail
+            c = te.textCursor()
+            c.setPosition(base_pos)
+            c.insertText(full)
+            if sel_rel_in_tpl is not None:
+                sa = base_pos + len(lead) + sel_rel_in_tpl
+                c.setPosition(sa)
+                c.setPosition(sa + sel_len, QTextCursor.KeepAnchor)
+            te.setTextCursor(c)
+            te.setFocus()
+
+        label = action
+        for _gname, items in PALETTE_GROUPS:
+            for a_, _sym, lab_, _tip in items:
+                if a_ == action:
+                    label = lab_
+                    break
+
+        # ---- 前倚音 / 长前倚音
+        if action in ("grace_pre", "grace_pre_long"):
+            long = action.endswith("_long")
+            gpre = "^l" if long else "^"
+            if note_ok:
+                pre, base, marks = self._palette_split_note(tok)
+                main_tok = (base + marks) if pre else tok
+                new = f"{gpre}{base} {main_tok}"
+                replace_range(t_start, t_end, new, len(gpre), len(base))
+            else:
+                insert_smart(f"{gpre}5 1", len(gpre), 1)
+            self._palette_status(label)
+            return
+
+        # ---- 后倚音 / 长后倚音
+        if action in ("grace_post", "grace_post_long"):
+            long = action.endswith("_long")
+            gpre = "^l" if long else "^"
+            if note_ok:
+                pre, base, marks = self._palette_split_note(tok)
+                new = tok + gpre + base
+                replace_range(t_start, t_end, new, len(tok) + len(gpre), len(base))
+            else:
+                insert_smart(f"1{gpre}2", 1 + len(gpre), 1)
+            self._palette_status(label)
+            return
+
+        # ---- 装饰音（滑音 / 波音 / 颤音 / 回音）：替换已有装饰音后缀
+        if action in ORN_ACTION_CODES:
+            code = ORN_ACTION_CODES[action]
+            if note_ok:
+                pre, base, marks = self._palette_split_note(tok)
+                marks2 = re.sub(r"tr|[↑↓↗↘wWxXtTuU/\\]", "", marks)
+                new = (pre or "") + base + marks2 + code
+                replace_range(t_start, t_end, new)
+            else:
+                insert_smart("1" + code, 0, 1)
+            self._palette_status(label)
+            return
+
+        # ---- 升降号：专业浮标（不占间距）
+        if action.startswith("acc:"):
+            acc = action.split(":", 1)[1]
+            if note_ok:
+                pre, base, marks = self._palette_split_note(tok)
+                if base.startswith("[") and base.endswith("]"):
+                    inner = base[1:-1].strip()
+                    parts = [x for x in re.split(r"\s+", inner) if x]
+                    if parts:
+                        parts[0] = acc + re.sub(r"^[#b]+", "", parts[0])
+                    nb = "[" + " ".join(parts) + "]"
+                else:
+                    nb = acc + re.sub(r"^[#b]+", "", base)
+                new = (pre or "") + nb + marks
+                replace_range(t_start, t_end, new)
+            else:
+                insert_smart(acc + "1", len(acc), 1)
+            self._palette_status(label)
+            return
+
+        # ---- 奏法 / 附点 / 减时线 / 连音线
+        if action.startswith("mark:"):
+            kind = action.split(":", 1)[1]
+            mark_ch = {"accent": ">", "fermata": "*", "breath": "!", "dot": ".",
+                       "underline": "_", "tie": "~"}.get(kind, "")
+            if not mark_ch:
+                return
+            if note_ok:
+                pre, base, marks = self._palette_split_note(tok)
+                if mark_ch == "_":
+                    m2 = marks + "_"
+                elif mark_ch not in marks:
+                    m2 = marks + mark_ch
+                else:
+                    m2 = marks
+                new = (pre or "") + base + m2
+                replace_range(t_start, t_end, new)
+            else:
+                insert_smart("1" + mark_ch, 0, 1)
+            self._palette_status(label)
+            return
+
+        # ---- 和弦 / 连音组：选中音符后包裹
+        if action in ("wrap:chord", "wrap:tuplet"):
+            is_chord = (action == "wrap:chord")
+            sel_tokens = tok.split() if tok else []
+            if has_sel and len(sel_tokens) >= 2:
+                if is_chord and all(re.fullmatch(r"[#b]?[0-7][',]*", x) for x in sel_tokens):
+                    replace_range(t_start, t_end, "[ " + " ".join(sel_tokens) + " ]")
+                    self._palette_status(label)
+                    return
+                if not is_chord:
+                    replace_range(t_start, t_end, "( " + " ".join(sel_tokens) + " )")
+                    self._palette_status(label)
+                    return
+            if is_chord and note_ok:
+                pre, base, marks = self._palette_split_note(tok)
+                if base.startswith("[") and base.endswith("]"):
+                    self._palette_status(label)
+                    return
+                new = (pre or "") + "[ " + base + " ]" + marks
+                replace_range(t_start, t_end, new)
+                self._palette_status(label)
+                return
+            tpl = "[1 3 5]" if is_chord else "( 5_ 6_ 7_ )"
+            inner = "1 3 5" if is_chord else "5_ 6_ 7_"
+            insert_smart(tpl, tpl.index(inner), len(inner))
+            self._palette_status(label)
+            return
+
+        # ---- 结构 / 小节 / 表情术语：在光标处（或当前音符后）按整词插入
+        if action.startswith("insert:"):
+            ins = action.split(":", 1)[1]
+            insert_smart(ins)
+            self._palette_status(label)
+            return
+
     def _apply_text_silent(self, from_button: bool = False) -> bool:
         self._text_timer.stop()
         text = self.text_edit.toPlainText()
@@ -2092,7 +3690,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._set_text_status(f"解析失败：{e}", error=True)
             return False
-        # 保留同名音轨的勾选状态
+        # 保留同名音轨的勾选状态（组别与括号样式以文本解析结果为准，不再按名字回写旧逐轨括号）
         old_sel = {t.name: t.selected for t in self.score.tracks}
         for t in new_score.tracks:
             if t.name in old_sel:
@@ -2101,6 +3699,9 @@ class MainWindow(QMainWindow):
             self._stop_playback()
         self._clear_selection(clear_beat=False)
         self.score = new_score
+        if self._input_mode:
+            self._entry_track_idx = min(self._entry_track_idx, max(0, len(self.score.tracks) - 1))
+            self._reset_entry_session()
         n_fuzzy = self._apply_fuzzy_auto(self.score)
         self._set_text_error(None)
         self._sync_info_fields()
@@ -2117,6 +3718,10 @@ class MainWindow(QMainWindow):
     def _set_score(self, score: Score, message: str = "", switch_preview: bool = True):
         if self.player.playing or self._was_playing:
             self._stop_playback()
+        if getattr(self, "_input_mode", False):
+            self._set_input_mode(False)
+        self._entry_track_idx = 0
+        self._reset_entry_session()
         self._clear_selection(clear_beat=True)
         self.score = score
         for t in self.score.tracks:
@@ -2127,6 +3732,7 @@ class MainWindow(QMainWindow):
             if message:
                 message = message + f"；已自动对齐节奏（{self._fuzzy_label()}，修正 {n_fuzzy} 处）"
         self._resume_beat = 0.0
+        self._play_pos_sec = 0.0
         self._sync_info_fields()
         self._rebuild_track_list()
         self._apply_opts_and_relayout(rebuild_text=True)
@@ -2145,6 +3751,17 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self.status.showMessage(f"示例加载失败：{e}", 5000)
             return
+        # 示例自带分组括号（如四声部密集示例）：自动切到合唱总谱模式以展示按组系统括号
+        if "分组:" in dsl and self.mode not in ("choir", "score"):
+            self.mode = "choir"
+            for r in (self.radio_multi, self.radio_single, self.radio_choir, self.radio_score):
+                r.blockSignals(True)
+            try:
+                self.radio_choir.setChecked(True)
+            finally:
+                for r in (self.radio_multi, self.radio_single, self.radio_choir, self.radio_score):
+                    r.blockSignals(False)
+            self.settings.setValue("output/mode", self.mode)
         self.score = score
         for t in self.score.tracks:
             t.selected = True
@@ -2223,7 +3840,11 @@ class MainWindow(QMainWindow):
 
     # ================================================================== 设置 / 帮助
     def open_settings(self):
-        dlg = SettingsDialog(self, self.settings)
+        try:
+            devs = self.player.midi.list_devices()
+        except Exception:
+            devs = []
+        dlg = SettingsDialog(self, self.settings, tracks=self.score.tracks, devices=devs)
         if dlg.exec() == QDialog.Accepted:
             vals = dlg.save()
             self._play_highlight = bool(vals.get("play/highlight", True))
@@ -2232,6 +3853,14 @@ class MainWindow(QMainWindow):
                 self._export_scale = float(vals.get(EXPORT_SCALE_KEY, 3.0))
             except Exception:
                 self._export_scale = 3.0
+            self.entry_keys = load_entry_keys(self.settings)
+            # v2.7.4：自定义音色库、每轨端口/通道已写回 Track / QSettings
+            self.custom_instruments = load_custom_instruments(self.settings)
+            self.player.custom_instruments = self.custom_instruments
+            self._rebuild_track_list()
+            self._apply_opts_and_relayout(rebuild_text=True)
+            if self._input_mode:
+                self._update_entry_bar_state()
             self.status.showMessage("设置已保存", 3000)
 
     def open_help(self):
@@ -2245,12 +3874,13 @@ class MainWindow(QMainWindow):
             "<ul>"
             "<li>MIDI → 精致简谱：多轨/单轨输出、音轨自选、调号/拍号/速度/标题/作者可改</li>"
             "<li>简谱文本 ↔ MIDI 双向转换，实时预览</li>"
-            "<li>图片识谱：内置离线轻量模型 + 外接 OpenAI 兼容视觉 API</li>"
+            "<li>图片识谱：内置 RapidOCR / PP-OCRv3 离线模型（Apache-2.0）+ 外接 OpenAI 兼容视觉 API</li>"
             "<li>5 套外观预设与丰富排版设置、PNG / PDF / SVG 导出</li>"
             "<li>调用系统内置音源（Microsoft GS Wavetable Synth）预览播放，逐音符高亮</li>"
             "<li>点选音符修改与设定播放起点 · MIDI 键盘按键替换音高 / 实时录制 · 节奏模糊自动对齐</li>"
             "</ul>"
-            "<p style='color:#7A8194;font-size:12px;'>简谱排版引擎 · 本地 OCR：RapidOCR(PP-OCRv3) + 几何分析</p>"
+            "<p style='color:#7A8194;font-size:12px;'>简谱排版引擎 · 本地 OCR：RapidOCR（rapidocr-onnxruntime 1.2.3）与 PaddleOCR PP-OCRv3 模型，Apache-2.0<br>"
+            "模型权重版权归百度及/或 PaddleOCR 权利方所有；第三方许可见随附 THIRD_PARTY_NOTICES.md 与 licenses/</p>"
             "<p style='color:#4F46E5;font-size:13px;font-weight:600;'>作者：hmchen</p>")
 
     # ================================================================== 导出
@@ -2344,14 +3974,19 @@ class MainWindow(QMainWindow):
             path += ".mid"
         self._remember_export(path)
         try:
-            export_midi(self.score, path, mode=self.mode, selected_only=True)
+            export_midi(self.score, path, mode=self.mode, selected_only=True,
+                        custom_library=self.custom_instruments)
         except Exception as e:
             traceback.print_exc()
             QMessageBox.warning(self, "导出失败", f"导出 MIDI 失败：\n{e}")
             return
-        mode_txt = {"multi": "多轨（每条音轨一个 MIDI 轨）", "choir": "合唱总谱（按音轨分轨导出）"}.get(self.mode, "单轨（合并所选音轨）")
-        self.status.showMessage(f"已导出 MIDI：{path}", 6000)
-        QMessageBox.information(self, "导出成功", f"已导出 MIDI（{mode_txt}，{len(sel)} 条音轨参与）：\n{path}")
+        mode_txt = {"multi": "多轨（每条音轨一个 MIDI 轨）",
+                    "choir": "合唱总谱（按音轨分轨导出）",
+                    "score": "总谱模式（按音轨分轨导出）"}.get(self.mode, "单轨（合并所选音轨）")
+        self.status.showMessage(f"已导出 MIDI：{path}（已展开反复/房子，含变速、力度与全部歌词通道）", 6000)
+        QMessageBox.information(self, "导出成功",
+                                f"已导出 MIDI（{mode_txt}，{len(sel)} 条音轨参与；反复/房子已按实际演奏展开，"
+                                f"包含歌词 meta 事件与变速/转调）：\n{path}")
 
     def export_text_dialog(self):
         path, _ = QFileDialog.getSaveFileName(self, "导出简谱文本", self._default_export_path("txt"), "文本文件 (*.txt)")
@@ -2554,6 +4189,377 @@ class MainWindow(QMainWindow):
         mnum = int(sb.beat_start // mlen) + 1 if mlen > 0 else 1
         self.status.showMessage(f"播放起点：第 {mnum} 小节（第 {beat + 1:g} 拍）", 2500)
 
+    # ------------------------------------------------------------------ 预览中右键插入辅助记号
+    def _preview_target_for_symbol(self, sb):
+        """把预览中选中的音符映射到简谱文本里的音符记号区间（含所属分节与分节记号表）。"""
+        lay = getattr(self, "_last_layout", None)
+        gi = getattr(sb, "group", -1)
+        sym = getattr(sb, "sym", None)
+        if lay is None or sym is None or not (0 <= gi < len(lay.groups)):
+            return None
+        if self._text_timer.isActive():
+            self._text_timer.stop()
+            self._apply_text_silent()
+        text = self.text_edit.toPlainText()
+        try:
+            tmp = parse_jianpu_text(text)
+            sections = scan_text_tokens(text)
+        except Exception:
+            return None
+        # 当前乐谱音轨号 -> 文本中分节号（文本只包含勾选/有音符的音轨）
+        emitted = [i for i, t in enumerate(self.score.tracks) if t.notes and t.selected]
+        if not emitted:
+            emitted = [i for i, t in enumerate(self.score.tracks) if t.notes]
+        pairs: list[tuple[int, int]] = []
+        for per_tone in (getattr(sym, "tone_src", None) or []):
+            for pair in (per_tone or []):
+                if isinstance(pair, (tuple, list)) and len(pair) == 2:
+                    try:
+                        pairs.append((int(pair[0]), int(pair[1])))
+                    except Exception:
+                        pass
+        if not pairs:
+            for gidx in (lay.groups[gi].sources or []):
+                for ni, nt in enumerate(self.score.tracks[gidx].notes if 0 <= gidx < len(self.score.tracks) else []):
+                    if not getattr(nt, "grace", False) and nt.start == sym.start:
+                        pairs.append((gidx, ni))
+                        break
+        seen = set()
+        for orig_ti, ni in pairs:
+            if (orig_ti, ni) in seen:
+                continue
+            seen.add((orig_ti, ni))
+            if orig_ti not in emitted:
+                continue
+            text_ti = emitted.index(orig_ti)
+            if not (0 <= text_ti < len(tmp.tracks) and 0 <= text_ti < len(sections)):
+                continue
+            tnotes = tmp.tracks[text_ti].notes
+            orig_note = None
+            if 0 <= orig_ti < len(self.score.tracks):
+                src_notes = self.score.tracks[orig_ti].notes
+                if 0 <= ni < len(src_notes):
+                    orig_note = src_notes[ni]
+            seq = -1
+            # 首选同下标音符，但校验音高/起点一致（谱面若经 MIDI / 节奏对齐重建，下标可能已变）
+            if 0 <= ni < len(tnotes):
+                cand = tnotes[ni]
+                if (orig_note is None or
+                        (not getattr(cand, "grace", False) and not getattr(orig_note, "grace", False)
+                         and int(cand.pitch) == int(orig_note.pitch)
+                         and cand.start == orig_note.start)):
+                    seq = getattr(cand, "_tok_seq", -1)
+            # 按“同音高 + 覆盖起音位置”回查（兼容连音线合并 / 跨小节延音合并后的音符）
+            if seq < 0 and orig_note is not None and not getattr(orig_note, "grace", False):
+                for cand in tnotes:
+                    if getattr(cand, "grace", False) or int(cand.pitch) != int(orig_note.pitch):
+                        continue
+                    if cand.start <= orig_note.start < cand.start + cand.dur:
+                        seq = getattr(cand, "_tok_seq", -1)
+                        break
+            sec = sections[text_ti]
+            if seq in sec["note_spans"]:
+                a, b, tok = sec["note_spans"][seq]
+                return {"track": text_ti, "orig_track": orig_ti, "seq": seq, "tok": tok,
+                        "span": (a, b), "tokens": sec["tokens"], "sections": sections,
+                        "text": text}
+        return None
+
+    def _preview_transform_note_token(self, action: str, tok: str) -> str | None:
+        """预览右键：对单个音符记号套用辅助记号（与文本页“辅助记号一览”相同的 DSL 规则）。"""
+        if not self._palette_is_note_token(tok):
+            return None
+        pre, base, marks = self._palette_split_note(tok)
+        if action in ("grace_pre", "grace_pre_long"):
+            long = action.endswith("_long")
+            gpre = "^l" if long else "^"
+            main_tok = (base + marks) if pre else tok
+            return f"{gpre}{base} {main_tok}"
+        if action in ("grace_post", "grace_post_long"):
+            long = action.endswith("_long")
+            gpre = "^l" if long else "^"
+            return tok + gpre + base
+        if action in ORN_ACTION_CODES:
+            code = ORN_ACTION_CODES[action]
+            marks2 = re.sub(r"tr|[↑↓↗↘wWxXtTuU/\\]", "", marks)
+            return (pre or "") + base + marks2 + code
+        if action.startswith("acc:"):
+            what = action.split(":", 1)[1]
+            acc = what if what in ("#", "b") else ""
+            if base.startswith("[") and base.endswith("]"):
+                inner = base[1:-1].strip()
+                parts = [x for x in re.split(r"\s+", inner) if x]
+                if parts:
+                    parts[0] = acc + re.sub(r"^[#b]+", "", parts[0])
+                nb = "[" + " ".join(parts) + "]"
+            else:
+                nb = acc + re.sub(r"^[#b]+", "", base)
+            return (pre or "") + nb + marks
+        if action.startswith("mark:"):
+            kind = action.split(":", 1)[1]
+            mark_ch = {"accent": ">", "fermata": "*", "breath": "!", "dot": ".",
+                       "underline": "_", "tie": "~"}.get(kind, "")
+            if not mark_ch:
+                return None
+            if mark_ch == "_":
+                m2 = marks + "_"
+            elif mark_ch not in marks:
+                m2 = marks + mark_ch
+            else:
+                m2 = marks
+            return (pre or "") + base + m2
+        if action == "clear_marks":
+            m2 = re.sub(r"tr|[↑↓↗↘wWxXtTuU/\\]", "", marks)
+            m2 = m2.replace(">", "").replace("*", "").replace("!", "")
+            return (pre or "") + base + m2
+        return None
+
+    def _preview_apply_action(self, action: str, sb, label: str = ""):
+        """在预览中右键套用记号：改写简谱文本对应记号/小节后立即重新应用并排版。"""
+        tgt = self._preview_target_for_symbol(sb)
+        if tgt is None:
+            self.status.showMessage("无法定位该音符在简谱文本中的位置，请切到“简谱文本”页手动插入", 4000)
+            return
+        text = tgt["text"]
+        if action.startswith(("mdyn:", "mhair:", "mvolta:", "mclear:")):
+            seg = measure_segment(tgt["tokens"], tgt["span"][0])
+            if seg is None:
+                self.status.showMessage("无法定位所在小节", 3000)
+                return
+            kind, val = action.split(":", 1)
+            if kind == "mdyn":
+                remove_kinds = {"dyn"}
+                new_mark = "@" + val
+            elif kind == "mhair":
+                remove_kinds = {"hair"}
+                new_mark = "@cresc" if val == "cresc" else "@dim"
+            elif kind == "mvolta":
+                remove_kinds = {"volta"}
+                new_mark = "@" + val
+            else:
+                remove_kinds = {"dyn", "hair", "volta"} if val == "all" else {"dyn", "hair"}
+                new_mark = None
+            kept = [tk["tok"] for tk in seg["tokens"] if tk.get("mark_kind") not in remove_kinds]
+            toks = ([new_mark] if new_mark else []) + kept
+            new_str = " ".join(toks)
+            a, b = seg["start"], seg["end"]
+        else:
+            new_str = self._preview_transform_note_token(action, tgt["tok"])
+            if new_str is None:
+                self.status.showMessage("该位置不是可套用记号的音符", 3000)
+                return
+            if new_str == tgt["tok"]:
+                self.status.showMessage(f"该音已是所选记号（{label or action}）", 2500)
+                return
+            a, b = tgt["span"]
+
+        c = self.text_edit.textCursor()
+        c.setPosition(a)
+        c.setPosition(b, QTextCursor.KeepAnchor)
+        c.insertText(new_str)
+        self._meta_timer.stop()
+        ok = self._apply_text_silent()
+        if not ok:
+            # 解析失败时回滚，避免留下损坏文本
+            self._updating_text = True
+            try:
+                self.text_edit.setPlainText(text)
+            finally:
+                self._updating_text = False
+            self._apply_text_silent()
+            self.status.showMessage("插入失败，已还原文本；请检查该音符写法", 4000)
+            return
+        self._palette_status(label or action)
+
+    def _on_preview_symbol_context_menu(self, sb, global_pos):
+        """在简谱预览中右键音符：弹出分组辅助记号菜单，可视化插入到对应音轨/小节。"""
+        if sb is None or getattr(sb, "kind", "") != "note":
+            return
+        # 让当前右键音符处于选中状态（便于观察与继续编辑），但不改变播放起点
+        self._sel_box = sb
+        self._sel_tone_idx = 0
+        try:
+            self.canvas.set_selected(sb)
+        except Exception:
+            pass
+        self._populate_edit_bar(sb)
+        mlen = self.score.measure_len
+        mnum = int(sb.beat_start // mlen) + 1 if mlen > 0 else 1
+
+        menu = QMenu(self)
+        hdr = menu.addAction(f"第 {mnum} 小节 · 预览中插入辅助记号")
+        hdr.setEnabled(False)
+        menu.addSeparator()
+        note_menus = [
+            ("装饰音", [
+                ("上滑音  ↗", "orn_slide_up"), ("下滑音  ↘", "orn_slide_down"),
+                ("波音  〰", "orn_mordent"), ("下波音  〰↓", "orn_mordent_lower"),
+                ("复波音  〰〰", "orn_mordent_double"), ("短颤音  tr", "orn_trill"),
+                ("长颤音  tr~~~", "orn_trill_long"), ("顺回音  ∿", "orn_turn"),
+                ("逆回音  ∿↓", "orn_turn_inv"),
+            ]),
+            ("倚音", [
+                ("前倚音（短，带斜线）", "grace_pre"), ("长前倚音（不带斜线）", "grace_pre_long"),
+                ("后倚音（短，带斜线）", "grace_post"), ("长后倚音（不带斜线）", "grace_post_long"),
+            ]),
+            ("变音记号", [
+                ("升号  ♯", "acc:#"), ("降号  ♭", "acc:b"), ("还原（去掉升降号）", "acc:nat"),
+            ]),
+            ("奏法记号", [
+                ("重音  >", "mark:accent"), ("延长记号  ⌒•", "mark:fermata"),
+                ("换气记号  ❜", "mark:breath"), ("附点  ·", "mark:dot"),
+                ("加一条减时线  _", "mark:underline"), ("连音线  ~", "mark:tie"),
+            ]),
+        ]
+        for title, items in note_menus:
+            sub = menu.addMenu(title)
+            for lab, act_id in items:
+                act = sub.addAction(lab)
+                act.setData(("note", act_id, lab))
+            if title == "奏法记号":
+                sub.addSeparator()
+                act = sub.addAction("清除本音装饰与奏法（保留节奏）")
+                act.setData(("note", "clear_marks", "清除装饰与奏法"))
+        menu.addSeparator()
+        dyn_sub = menu.addMenu("本小节力度（属于本音轨）")
+        for lab, val in [("弱  p", "p"), ("很弱  pp", "pp"), ("极弱  ppp", "ppp"),
+                         ("中弱  mp", "mp"), ("中强  mf", "mf"), ("强  f", "f"),
+                         ("很强  ff", "ff"), ("极强  fff", "fff"),
+                         ("突强  sfz", "sfz"), ("强后弱  fp", "fp")]:
+            act = dyn_sub.addAction(lab)
+            act.setData(("measure", f"mdyn:{val}", f"力度 {val}"))
+        hair_sub = menu.addMenu("本小节渐强 / 渐弱")
+        act = hair_sub.addAction("渐强  ＜")
+        act.setData(("measure", "mhair:cresc", "渐强"))
+        act = hair_sub.addAction("渐弱  ＞")
+        act.setData(("measure", "mhair:dim", "渐弱"))
+        struct_sub = menu.addMenu("小节结构")
+        act = struct_sub.addAction("第一房子  1.")
+        act.setData(("measure", "mvolta:1.", "第一房子"))
+        act = struct_sub.addAction("第二房子  2.")
+        act.setData(("measure", "mvolta:2.", "第二房子"))
+        struct_sub.addSeparator()
+        act = struct_sub.addAction("清除本小节力度 / 渐强渐弱")
+        act.setData(("measure", "mclear:dynhair", "清除本小节力度与渐强渐弱"))
+        # v2.7.4：前奏/片段无含义括号（纯视觉标记，不影响时值、播放与 MIDI 事件）
+        ti_paren = -1
+        for per_tone in (getattr(sb.sym, "tone_src", None) or []):
+            for gidx, _nidx in (per_tone or []):
+                if 0 <= int(gidx) < len(self.score.tracks):
+                    ti_paren = int(gidx)
+                    break
+            if ti_paren >= 0:
+                break
+        if ti_paren >= 0:
+            p_sub = menu.addMenu(f"前奏括号（无含义 · 音轨「{self.score.tracks[ti_paren].name}」）")
+            if self._paren_pending is not None and self._paren_pending[0] == ti_paren:
+                p_hdr = p_sub.addAction(f"已设起点：{float(self._paren_pending[1]):g} 拍（请到结束音选“到本音结束”）")
+                p_hdr.setEnabled(False)
+                p_sub.addSeparator()
+            for lab, cmd in [("从本音开始（设为起点）", "start"),
+                             ("到本音结束（设为终点）", "end"),
+                             ("用括号包住本小节", "measure")]:
+                act = p_sub.addAction(lab)
+                act.setData(("paren", cmd, lab))
+            p_sub.addSeparator()
+            act = p_sub.addAction("清除本轨全部前奏括号")
+            act.setData(("paren", "clear", "清除前奏括号"))
+        # v2.7.5：右键音符也可插入歌词通道 / 编辑已有各段歌词（与右键音符下方歌词区一致）
+        ti_lyr = self._track_for_preview_box(sb)
+        if ti_lyr >= 0:
+            l_sub = menu.addMenu(f"歌词通道（音轨「{self.score.tracks[ti_lyr].name}」）")
+            self._fill_lyric_channel_menu(l_sub, ti_lyr)
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        data = chosen.data()
+        if (isinstance(data, tuple) and len(data) >= 2 and data[0] == "paren"):
+            self._apply_paren_action(str(data[1]), ti_paren, Fraction(sb.sym.start),
+                                     Fraction(sb.sym.dur or 0))
+            return
+        if isinstance(data, tuple) and len(data) == 3:
+            self._preview_apply_action(data[1], sb, data[2])
+
+    def _add_paren_range(self, tr: Track, start: Fraction, end: Fraction):
+        """向音轨追加/合并一个无含义括号范围 [start, end)（拍）。"""
+        s, e = Fraction(start), Fraction(end)
+        if e <= s:
+            return False
+        cur = []
+        for rng in (getattr(tr, "paren_ranges", None) or []):
+            try:
+                rs, re = Fraction(rng[0]), Fraction(rng[1])
+            except Exception:
+                continue
+            if re > rs:
+                cur.append([rs, re])
+        merged = []
+        ns, ne = s, e
+        for rs, re in sorted(cur, key=lambda x: x[0]):
+            if re < ns or rs > ne:
+                merged.append([rs, re])
+            else:
+                ns = min(ns, rs)
+                ne = max(ne, re)
+        merged.append([ns, ne])
+        merged.sort(key=lambda x: x[0])
+        tr.paren_ranges = [(a, b) for a, b in merged]
+        return True
+
+    def _apply_paren_action(self, cmd: str, ti: int, start: Fraction, dur: Fraction):
+        if not (0 <= ti < len(self.score.tracks)):
+            return
+        tr = self.score.tracks[ti]
+        st = Fraction(start)
+        en = st + Fraction(dur or 0)
+        if cmd == "start":
+            self._paren_pending = (ti, st)
+            self.status.showMessage(
+                f"前奏括号起点已设：音轨「{tr.name}」{float(st):g} 拍；请右键要结束的音符，选“到本音结束（设为终点）”", 6000)
+            return
+        if cmd == "end":
+            if self._paren_pending is None or self._paren_pending[0] != ti:
+                self.status.showMessage("请先在同一条音轨的起始音符上右键，选择“从本音开始（设为起点）”", 4000)
+                return
+            s0 = Fraction(self._paren_pending[1])
+            e0 = max(en, st + Fraction(dur or 0))
+            if e0 <= s0:
+                # 结束音在起点之前：自动按两音先后交换，让括号覆盖两者之间
+                s0, e0 = e0, s0
+            if e0 <= s0:
+                self.status.showMessage("起点与终点重合，无法形成括号范围", 3000)
+                return
+            self._add_paren_range(tr, s0, e0)
+            self._paren_pending = None
+            self._apply_opts_and_relayout(rebuild_text=True)
+            self.status.showMessage(
+                f"已在音轨「{tr.name}」添加前奏括号：{float(s0):g} – {float(e0):g} 拍（纯视觉标记，不改变时值与播放）", 4500)
+            return
+        if cmd == "measure":
+            mlen = self.score.measure_len
+            if mlen <= 0:
+                return
+            mi = int(st // mlen)
+            ms = Fraction(mi) * mlen
+            me = ms + mlen
+            self._add_paren_range(tr, ms, me)
+            self._apply_opts_and_relayout(rebuild_text=True)
+            self.status.showMessage(
+                f"已在音轨「{tr.name}」第 {mi + 1} 小节添加前奏括号（纯视觉标记）", 3500)
+            return
+        if cmd == "clear":
+            tr.paren_ranges = []
+            if self._paren_pending is not None and self._paren_pending[0] == ti:
+                self._paren_pending = None
+            self._apply_opts_and_relayout(rebuild_text=True)
+            self.status.showMessage(f"已清除音轨「{tr.name}」的全部前奏括号", 3000)
+
+    def _build_transport_plan(self):
+        """按当前勾选音轨构建演奏时间线（含反复展开、变速、延长记号等）。"""
+        from .performance import build_performance
+        tracks = [t for t in self.score.tracks if t.selected and not t.muted and t.notes]
+        return build_performance(self.score, tracks)
+
     def _set_play_position(self, beat: float, seek: bool = True):
         try:
             total = max(float(self.score.total_beats), 1e-6)
@@ -2562,18 +4568,26 @@ class MainWindow(QMainWindow):
         b = max(0.0, min(float(beat), total))
         self._resume_beat = b
         self._total_beats = total
+        try:
+            plan = self._build_transport_plan()
+            total_sec = float(plan.total_sec)
+            target_sec = float(plan.first_time_for_beat(b)) if plan.measures else 0.0
+        except Exception:
+            total_sec = total * 60.0 / max(20.0, float(self.score.bpm or 96.0))
+            target_sec = b * 60.0 / max(20.0, float(self.score.bpm or 96.0))
+        self._total_sec = total_sec
+        self._play_pos_sec = max(0.0, min(target_sec, total_sec))
         self._last_scroll_target = None
         self._setting_slider = True
         try:
-            self.slider.setValue(int(min(1.0, b / total) * 1000))
+            self.slider.setValue(int(min(1.0, self._play_pos_sec / max(total_sec, 1e-6)) * 1000))
         finally:
             self._setting_slider = False
-        fps = max(20.0, float(self.score.bpm or 96))
-        self.lbl_time.setText(f"{_fmt_time(b * 60.0 / fps)} / {_fmt_time(total * 60.0 / fps)}")
+        self.lbl_time.setText(f"{_fmt_time(self._play_pos_sec)} / {_fmt_time(total_sec)}")
         if seek and (self.player.playing or self._was_playing):
             self._was_playing = True
             try:
-                if not self.player.play(self.score, b):
+                if not self.player.play(self.score, from_sec=self._play_pos_sec):
                     self._finish_playback()
             except Exception:
                 self._finish_playback()
@@ -2588,9 +4602,11 @@ class MainWindow(QMainWindow):
     def _on_play_from_selected(self):
         if self._sel_box is None:
             return
-        self._resume_beat = float(self._sel_box.beat_start)
+        beat = float(self._sel_box.beat_start)
+        self._resume_beat = beat
+        self._set_play_position(beat, seek=False)
         if self.player.playing:
-            self._set_play_position(self._resume_beat, seek=True)
+            self._set_play_position(beat, seek=True)
         else:
             self._toggle_play()
 
@@ -2822,6 +4838,542 @@ class MainWindow(QMainWindow):
         self.status.showMessage(f"MIDI 键盘已将所选音改为 {self._fmt_jp(jp)}（MIDI {pitch}）", 2500)
         return True
 
+    # ================================================================== 新建空白简谱 + 预览键盘 / MIDI 直接输入简谱
+    def new_blank_score(self):
+        """新建空白简谱：1 条“旋律”音轨、1=C、4/4、速度 90，预置 4 个空白小节并开启键盘 / MIDI 直接输入。"""
+        if self.player.playing or self._was_playing:
+            self._stop_playback()
+        sc = make_blank_score()
+        # 切到合唱总谱模式：后续插入多轨时默认纵向对齐，按组显示系统括号（单轨时同样正常显示）
+        self.mode = "choir"
+        for r in (self.radio_multi, self.radio_single, self.radio_choir, self.radio_score):
+            r.blockSignals(True)
+        try:
+            self.radio_choir.setChecked(True)
+        finally:
+            for r in (self.radio_multi, self.radio_single, self.radio_choir, self.radio_score):
+                r.blockSignals(False)
+        self.settings.setValue("output/mode", self.mode)
+        self._set_score(sc, "")
+        self._entry_track_idx = 0
+        self._set_input_mode(True)
+        self.status.showMessage(
+            "已新建空白简谱：1 条“旋律”音轨 · 1=C · 4/4 · 速度 90 · 4 个空白小节。"
+            "键盘输入已开启：点击预览曲谱后按 1-7 输入；右键左侧音轨或空白处可插入新音轨", 7000)
+
+    def _sync_entry_track_combo(self):
+        if not hasattr(self, "input_track_combo"):
+            return
+        combo = self.input_track_combo
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            for i, t in enumerate(self.score.tracks):
+                combo.addItem(t.name or f"音轨 {i + 1}", i)
+            if self.score.tracks:
+                if not (0 <= int(self._entry_track_idx) < len(self.score.tracks)):
+                    self._entry_track_idx = 0
+                j = combo.findData(int(self._entry_track_idx))
+                combo.setCurrentIndex(j if j >= 0 else 0)
+        finally:
+            combo.blockSignals(False)
+
+    def _update_entry_bar_state(self):
+        if not hasattr(self, "btn_kb_input"):
+            return
+        has_tr = bool(self.score.tracks)
+        try:
+            self.input_track_combo.setEnabled(has_tr)
+            self.btn_kb_input.setEnabled(has_tr)
+            if not has_tr and self._input_mode:
+                self._set_input_mode(False)
+        except Exception:
+            pass
+        self._update_entry_state_label()
+
+    def _entry_key_help_lines(self) -> list[str]:
+        ks = self.entry_keys or {}
+        return [
+            "数字 1-7：四分音符；0：休止（固定键）",
+            f"{pretty_key(ks.get('half', '-'))}：半拍（八分音符，先按此键再按数字）",
+            f"{pretty_key(ks.get('quarter', '='))}：四分之一拍（十六分音符，先按此键再按数字）",
+            f"{pretty_key(ks.get('dot', 'Space'))}：每次给前一个音增加一个附点的时值（基础时值的一半）",
+            f"{pretty_key(ks.get('triplet', 'Ctrl+3'))} / {pretty_key(ks.get('quintuplet', 'Ctrl+5'))} / "
+            f"{pretty_key(ks.get('septuplet', 'Ctrl+7'))}：包裹最近 3 / 5 / 7 个音为连音",
+            f"{pretty_key(ks.get('octave_up', chr(39)))} / {pretty_key(ks.get('octave_down', ','))}：前音升高 / 降低八度",
+            f"{pretty_key(ks.get('sharp', '#'))} / {pretty_key(ks.get('flat', 'b'))}：升号 / 降号前缀（再按数字）",
+            f"{pretty_key(ks.get('undo', 'Backspace'))}：撤销上一步；Esc：退出输入",
+        ]
+
+    def _update_entry_state_label(self):
+        if not hasattr(self, "lbl_entry_state"):
+            return
+        tip = "键盘输入简谱（先在预览画布上点击一下让曲谱获得焦点）：\n" + "\n".join(self._entry_key_help_lines())
+        self.lbl_entry_state.setToolTip(tip)
+        if not self._input_mode:
+            if hasattr(self, "btn_kb_input"):
+                self.btn_kb_input.setToolTip(tip)
+            self.lbl_entry_state.setText("点击“⌨ 键盘输入”开启：可直接用电脑键盘 / MIDI 键盘输入简谱")
+            return
+        tr, _idx = self._current_entry_track()
+        if tr is None:
+            self.lbl_entry_state.setText("当前没有音轨：请先右键音轨列表空白处插入新音轨")
+            return
+        dur_txt = {0: "四分", 1: "半拍", 2: "1/4拍"}.get(int(self._entry_underlines), "四分")
+        pending = [dur_txt]
+        if self._entry_acc == "#":
+            pending.append("♯")
+        elif self._entry_acc == "b":
+            pending.append("♭")
+        mlen = self.score.measure_len or Fraction(1)
+        cur = max(Fraction(0), self._entry_cursor)
+        mnum = int(cur // mlen) + 1
+        beat = float(cur - (mnum - 1) * mlen) + 1.0
+        self.lbl_entry_state.setText(
+            f"输入中 → {tr.name} ｜ 下一个：{' '.join(pending)} ｜ {mnum}小节·{beat:g}拍")
+
+    def _on_kb_input_toggled(self, on: bool):
+        if bool(on) == bool(self._input_mode):
+            return
+        self._set_input_mode(bool(on))
+
+    def _set_input_mode(self, on: bool):
+        on = bool(on)
+        had = bool(getattr(self, "_input_mode", False))
+        if on:
+            if not self.score.tracks:
+                if hasattr(self, "btn_kb_input"):
+                    self.btn_kb_input.blockSignals(True)
+                    self.btn_kb_input.setChecked(False)
+                    self.btn_kb_input.blockSignals(False)
+                QMessageBox.information(self, "键盘输入简谱", "当前乐谱没有音轨。\n请先新建简谱（Ctrl+N），或在左侧音轨列表空白处右键插入新音轨。")
+                return
+            if self.player.playing or self._was_playing:
+                self._stop_playback()
+            if hasattr(self, "tabs") and self.tabs.currentIndex() != 0:
+                self.tabs.setCurrentIndex(0)
+        self._input_mode = on
+        if hasattr(self, "btn_kb_input"):
+            btn = self.btn_kb_input
+            btn.blockSignals(True)
+            btn.setChecked(on)
+            btn.blockSignals(False)
+            btn.setText("⌨ 键盘输入（开）" if on else "⌨ 键盘输入")
+            btn.setStyleSheet(
+                "QPushButton{background:#4F46E5;border:1px solid #6366F1;color:#FFFFFF;font-weight:600;"
+                "padding:4px 10px;border-radius:4px;}"
+                "QPushButton:hover{background:#4338CA;}" if on else "")
+        if on:
+            self._reset_entry_session()
+            self._update_entry_bar_state()
+            QTimer.singleShot(0, lambda: self.canvas.setFocus(Qt.OtherFocusReason))
+            self.status.showMessage("键盘输入已开启：点击预览曲谱任意位置后按数字 1-7 输入；Esc 退出", 5000)
+        else:
+            self._entry_underlines = 0
+            self._entry_acc = ""
+            self._update_entry_bar_state()
+            if had:
+                self.status.showMessage("键盘输入已关闭", 2000)
+
+    def _on_input_track_changed(self, index: int):
+        if index < 0 or not (0 <= index < len(self.score.tracks)):
+            return
+        if index == int(self._entry_track_idx) and self._entry_last_note is not None:
+            # 仍重新定位到新选音轨末尾（例如同一音轨再次选择时也回到末尾）
+            pass
+        self._entry_track_idx = int(index)
+        if self._input_mode:
+            self._reset_entry_session()
+            QTimer.singleShot(0, lambda: self.canvas.setFocus(Qt.OtherFocusReason))
+            self.status.showMessage(f"键盘输入目标音轨：{self.score.tracks[index].name}", 2500)
+
+    def _current_entry_track(self):
+        if not self.score.tracks:
+            return None, -1
+        try:
+            ti = int(self._entry_track_idx)
+        except Exception:
+            ti = 0
+        if not (0 <= ti < len(self.score.tracks)):
+            ti = 0
+        self._entry_track_idx = ti
+        return self.score.tracks[ti], ti
+
+    def _reset_entry_session(self):
+        self._entry_undo = []
+        self._entry_underlines = 0
+        self._entry_acc = ""
+        tr, _idx = self._current_entry_track()
+        if tr is None:
+            self._entry_cursor = Fraction(0)
+            self._entry_last_note = None
+        else:
+            mains = [(i, n) for i, n in enumerate(tr.notes)
+                     if n.dur > 0 and not getattr(n, "grace", False)]
+            if mains:
+                li, last = max(mains, key=lambda x: (x[1].end, x[1].start))
+                self._entry_last_note = int(li)
+                self._entry_cursor = Fraction(last.end)
+            else:
+                self._entry_last_note = None
+                self._entry_cursor = Fraction(0)
+        self._update_entry_state_label()
+
+    def _entry_push_undo(self):
+        tr, idx = self._current_entry_track()
+        if tr is None:
+            return
+        self._entry_undo.append({
+            "idx": int(idx),
+            "notes": copy.deepcopy(tr.notes),
+            "cursor": Fraction(self._entry_cursor),
+            "last": self._entry_last_note,
+            "underlines": int(self._entry_underlines),
+            "acc": str(self._entry_acc),
+        })
+        if len(self._entry_undo) > 200:
+            del self._entry_undo[:-200]
+
+    def _entry_undo_last(self):
+        if not self._entry_undo:
+            self.status.showMessage("没有可撤销的输入", 2000)
+            return False
+        snap = self._entry_undo.pop()
+        idx = int(snap.get("idx", -1))
+        if not (0 <= idx < len(self.score.tracks)):
+            return False
+        self._entry_track_idx = idx
+        tr = self.score.tracks[idx]
+        tr.notes = snap["notes"]
+        self._entry_cursor = snap["cursor"]
+        self._entry_last_note = snap["last"]
+        self._entry_underlines = int(snap.get("underlines", 0))
+        self._entry_acc = str(snap.get("acc", ""))
+        self._sync_entry_track_combo()
+        self._after_entry_change("已撤销上一步输入")
+        return True
+
+    @staticmethod
+    def _entry_infer_base_dur(dur: Fraction) -> Fraction:
+        """没有记录基础时值时，从当前时值推断“加一个附点”所对应的基础时值。"""
+        d = Fraction(dur)
+        cands = [Fraction(4), Fraction(3), Fraction(2), Fraction(3, 2), Fraction(1), Fraction(3, 4),
+                 Fraction(1, 2), Fraction(3, 8), Fraction(1, 4), Fraction(3, 16), Fraction(1, 8), Fraction(1, 16)]
+        for b in cands:
+            if d > b:
+                k = (d / b - 1) * 2
+                if k.denominator == 1 and k >= 1:
+                    return b
+        return d
+
+    def _entry_dur_base(self) -> Fraction:
+        u = max(0, min(2, int(self._entry_underlines)))
+        return Fraction(1, 1 << u)
+
+    def _entry_insert_digit(self, digit: int, is_rest: bool = False) -> bool:
+        tr, _idx = self._current_entry_track()
+        if tr is None:
+            return False
+        if self.player.playing or self._was_playing:
+            self._stop_playback()
+        dur = self._entry_dur_base()
+        acc = self._entry_acc if digit > 0 else ""
+        self._entry_push_undo()
+        if is_rest or digit <= 0:
+            self._entry_cursor = Fraction(self._entry_cursor) + dur
+            self._entry_last_note = None
+            self._entry_underlines = 0
+            self._entry_acc = ""
+            self._after_entry_change(f"已输入休止（{float(dur):g} 拍）")
+            return True
+        try:
+            pitch = int(jianpu_to_pitch(acc, int(digit), 0, self.score.tonic))
+        except Exception:
+            self._entry_undo.pop() if self._entry_undo else None
+            return False
+        pitch = max(0, min(127, pitch))
+        note = Note(pitch, Fraction(self._entry_cursor), dur, 84)
+        try:
+            note._entry_base_dur = dur
+        except Exception:
+            pass
+        tr.notes.append(note)
+        self._entry_last_note = len(tr.notes) - 1
+        self._entry_cursor = Fraction(self._entry_cursor) + dur
+        self._entry_underlines = 0
+        self._entry_acc = ""
+        try:
+            kw = self._preview_kwargs(tr)
+            self.player.preview_note(kw["program"], pitch, velocity=84, is_drum=bool(tr.is_drum),
+                                     send_program=kw["send_program"], bank_msb=kw["bank_msb"],
+                                     bank_lsb=kw["bank_lsb"], port=kw["port"], channel=kw["channel"])
+        except Exception:
+            pass
+        mark = {"#": "♯", "b": "♭"}.get(acc, "")
+        self._after_entry_change(f"已输入 {mark}{digit}（{float(dur):g} 拍）→ {tr.name}")
+        return True
+
+    def _entry_apply_dot(self) -> bool:
+        tr, _idx = self._current_entry_track()
+        if tr is None:
+            return False
+        li = self._entry_last_note
+        if li is None or not (0 <= li < len(tr.notes)):
+            self.status.showMessage("附点：请先输入一个音符，再按空格给它增加附点时值", 2500)
+            return False
+        n = tr.notes[li]
+        if n.dur <= 0 or getattr(n, "grace", False):
+            return False
+        self._entry_push_undo()
+        base = getattr(n, "_entry_base_dur", None)
+        if not isinstance(base, Fraction) or base <= 0:
+            base = self._entry_infer_base_dur(n.dur)
+        try:
+            n._entry_base_dur = base
+        except Exception:
+            pass
+        n.dur = Fraction(n.dur) + base / 2
+        if n.end >= self._entry_cursor:
+            self._entry_cursor = Fraction(n.end)
+        self._after_entry_change(f"已为前音增加附点时值 → 当前 {float(n.dur):g} 拍")
+        return True
+
+    def _entry_shift_octave(self, step: int) -> bool:
+        tr, _idx = self._current_entry_track()
+        if tr is None:
+            return False
+        li = self._entry_last_note
+        if li is None or not (0 <= li < len(tr.notes)):
+            self.status.showMessage("八度：请先输入一个音符，再用 ' / , 升高或降低八度", 2500)
+            return False
+        n = tr.notes[li]
+        new_p = max(0, min(127, int(n.pitch) + 12 * int(step)))
+        if new_p == int(n.pitch):
+            return True
+        self._entry_push_undo()
+        n.pitch = new_p
+        try:
+            kw = self._preview_kwargs(tr)
+            self.player.preview_note(kw["program"], new_p, velocity=84, is_drum=bool(tr.is_drum),
+                                     send_program=kw["send_program"], bank_msb=kw["bank_msb"],
+                                     bank_lsb=kw["bank_lsb"], port=kw["port"], channel=kw["channel"])
+        except Exception:
+            pass
+        self._after_entry_change(f"前音八度{'升高' if step > 0 else '降低'} → {self._fmt_pitch_midi(new_p)}（MIDI {new_p}）")
+        return True
+
+    def _entry_set_underlines(self, u: int) -> bool:
+        u = int(u)
+        if u not in (1, 2):
+            return False
+        self._entry_underlines = 0 if self._entry_underlines == u else u
+        self._update_entry_state_label()
+        if self._entry_underlines == 1:
+            self.status.showMessage("待输入：半拍（八分音符）— 请按数字 1-7 或 0", 2000)
+        elif self._entry_underlines == 2:
+            self.status.showMessage("待输入：四分之一拍（十六分音符）— 请按数字 1-7 或 0", 2000)
+        else:
+            self.status.showMessage("待输入：四分音符", 2000)
+        return True
+
+    def _entry_set_accidental(self, acc: str) -> bool:
+        acc = str(acc or "")
+        if acc not in ("#", "b"):
+            return False
+        self._entry_acc = "" if self._entry_acc == acc else acc
+        self._update_entry_state_label()
+        self.status.showMessage(
+            "待输入：升号 ♯ — 请按数字 1-7" if self._entry_acc == "#" else
+            ("待输入：降号 ♭ — 请按数字 1-7" if self._entry_acc == "b" else "已取消升降号前缀"), 2000)
+        return True
+
+    def _entry_wrap_tuplet(self, n: int) -> bool:
+        tr, _idx = self._current_entry_track()
+        if tr is None:
+            return False
+        n = int(n)
+        m_map = {3: 2, 5: 4, 7: 4}
+        if n not in m_map:
+            return False
+        mains = sorted([nt for nt in tr.notes if nt.dur > 0 and not getattr(nt, "grace", False)],
+                       key=lambda nt: (nt.start, nt.pitch))
+        if len(mains) < n:
+            self.status.showMessage(f"{n}连音：音轨里不足 {n} 个音符", 2500)
+            return False
+        group = mains[-n:]
+        starts = [nt.start for nt in group]
+        contiguous = (len(set(starts)) == n and
+                      all(group[k].start == group[k - 1].end for k in range(1, n)))
+        if not contiguous:
+            self.status.showMessage(f"{n}连音：最近 {n} 个音不是连续输入的音符（中间有休止或重叠），无法包裹", 3000)
+            return False
+        m = m_map[n]
+        ratio = Fraction(m, n)
+        self._entry_push_undo()
+        pos = Fraction(group[0].start)
+        for nt in group:
+            nd = Fraction(nt.dur) * ratio
+            nt.dur = nd
+            nt.start = pos
+            pos += nd
+            try:
+                nt._entry_base_dur = nd
+            except Exception:
+                pass
+        self._entry_cursor = pos
+        last_obj = group[-1]
+        self._entry_last_note = next((i for i, x in enumerate(tr.notes) if x is last_obj), None)
+        self._entry_underlines = 0
+        self._entry_acc = ""
+        names = {3: "三连音", 5: "五连音", 7: "七连音"}
+        self._after_entry_change(f"已将最近 {n} 个音包裹为{names.get(n, f'{n}连音')}")
+        return True
+
+    def _entry_insert_midi(self, pitch: int, vel: int = 84) -> bool:
+        tr, _idx = self._current_entry_track()
+        if tr is None:
+            return False
+        if self.player.playing or self._was_playing:
+            self._stop_playback()
+        dur = self._entry_dur_base()
+        self._entry_push_undo()
+        note = Note(max(0, min(127, int(pitch))), Fraction(self._entry_cursor), dur,
+                    max(1, min(127, int(vel or 84))))
+        try:
+            note._entry_base_dur = dur
+        except Exception:
+            pass
+        tr.notes.append(note)
+        self._entry_last_note = len(tr.notes) - 1
+        self._entry_cursor = Fraction(self._entry_cursor) + dur
+        self._entry_underlines = 0
+        self._entry_acc = ""
+        self._after_entry_change(
+            f"MIDI 输入 {self._fmt_pitch_midi(int(note.pitch))}（MIDI {int(note.pitch)}，{float(dur):g} 拍）→ {tr.name}")
+        return True
+
+    def _handle_entry_key(self, event) -> bool:
+        """处理预览画布上的键盘输入。返回 True 表示该按键已被输入引擎消费。"""
+        try:
+            tok = key_event_token(event)
+        except Exception:
+            tok = ""
+        if not tok:
+            return False
+        if tok == "Esc":
+            self._set_input_mode(False)
+            return True
+        if len(tok) == 1 and tok in "1234567":
+            self._entry_insert_digit(int(tok), False)
+            return True
+        if tok == "0":
+            self._entry_insert_digit(0, True)
+            return True
+        keys = self.entry_keys or {}
+
+        def _match(action: str) -> bool:
+            v = normalize_key_token(str(keys.get(action, "") or ""))
+            return bool(v) and tok.lower() == v.lower()
+
+        if _match("half"):
+            self._entry_set_underlines(1)
+            return True
+        if _match("quarter"):
+            self._entry_set_underlines(2)
+            return True
+        if _match("dot"):
+            self._entry_apply_dot()
+            return True
+        if _match("triplet"):
+            self._entry_wrap_tuplet(3)
+            return True
+        if _match("quintuplet"):
+            self._entry_wrap_tuplet(5)
+            return True
+        if _match("septuplet"):
+            self._entry_wrap_tuplet(7)
+            return True
+        if _match("octave_up"):
+            self._entry_shift_octave(1)
+            return True
+        if _match("octave_down"):
+            self._entry_shift_octave(-1)
+            return True
+        if _match("sharp"):
+            self._entry_set_accidental("#")
+            return True
+        if _match("flat"):
+            self._entry_set_accidental("b")
+            return True
+        if _match("undo"):
+            self._entry_undo_last()
+            return True
+        return False
+
+    def _after_entry_change(self, status_msg: str = ""):
+        if not (self._input_mode and self.score.tracks):
+            return
+        self._refresh_track_info_labels()
+        self._update_track_count_label()
+        self._sync_entry_track_combo()
+        self._entry_underlines = int(self._entry_underlines) if 0 <= int(self._entry_underlines) <= 2 else 0
+        self._regenerate_text()
+        self._apply_opts_and_relayout(rebuild_text=False)
+        self._update_entry_state_label()
+        self.canvas.setFocus(Qt.OtherFocusReason)
+        QTimer.singleShot(0, self._ensure_entry_cursor_visible)
+        if status_msg:
+            self.status.showMessage(status_msg, 2500)
+
+    def _ensure_entry_cursor_visible(self):
+        """输入新音后把预览滚动到光标（最近音符）所在位置，保证输入点始终可见。"""
+        try:
+            lay = getattr(self, "_last_layout", None)
+            if lay is None or not getattr(lay, "symbols", None):
+                return
+            tr, idx = self._current_entry_track()
+            if tr is None:
+                return
+            boxes = [b for b in lay.symbols if getattr(b, "kind", "") == "note"]
+            if not boxes:
+                return
+            cur = Fraction(self._entry_cursor)
+            if self._entry_last_note is not None and 0 <= self._entry_last_note < len(tr.notes):
+                cur = Fraction(tr.notes[self._entry_last_note].start)
+            targets = [b for b in boxes if b.beat_start <= cur]
+            if not targets:
+                targets = boxes
+            maxb = max(b.beat_start for b in targets)
+            cands = [b for b in targets if b.beat_start == maxb]
+            gids = []
+            for gi, g in enumerate(getattr(lay, "groups", []) or []):
+                if idx in (getattr(g, "sources", []) or []):
+                    gids.append(gi)
+            if gids:
+                fc = [b for b in cands if int(getattr(b, "group", -1)) in gids]
+                if fc:
+                    cands = fc
+            box = cands[-1]
+            zoom = float(getattr(self.canvas, "zoom", 1.0) or 1.0)
+            y_canvas = float(self.canvas.page_top(int(box.page))) + (float(box.y) + float(box.h) / 2.0) * zoom
+            sb = self.scroll.verticalScrollBar()
+            vh = max(80, int(self.scroll.viewport().height()))
+            cur_top = int(sb.value())
+            if y_canvas < cur_top + 50 or y_canvas > cur_top + vh - 70:
+                target = int(y_canvas - vh * 0.62)
+                sb.setValue(max(0, min(int(sb.maximum()), target)))
+        except Exception:
+            pass
+
+    def _on_esc_pressed(self):
+        was_playing = bool(self.player.playing or self._was_playing)
+        if was_playing:
+            self._stop_playback()
+        if self._input_mode:
+            self._set_input_mode(False)
+        elif not was_playing:
+            self._stop_playback()
+
     # ------------------------------------------------------------------ MIDI 键盘设备与录制
     def _fill_midi_in_devices(self):
         if not hasattr(self, "midi_in_combo"):
@@ -2986,13 +5538,20 @@ class MainWindow(QMainWindow):
         if not events:
             return
         bpm = max(20.0, float(self.score.bpm or 96))
-        prog = 0
+        tr_live = None
         if self._midi_recording and 0 <= getattr(self, "_midi_rec_target", -1) < len(self.score.tracks):
-            prog = int(self.score.tracks[self._midi_rec_target].program or 0)
+            tr_live = self.score.tracks[self._midi_rec_target]
+        elif self._input_mode:
+            tr_in, _ti = self._current_entry_track()
+            if tr_in is not None:
+                tr_live = tr_in
+        kw = self._preview_kwargs(tr_live)
         for kind, pitch, vel, _ch, ts in events:
             pitch = int(pitch)
             if kind == "note_on":
-                self.player.live_note_on(pitch, int(vel), program=prog)
+                self.player.live_note_on(pitch, int(vel), program=kw["program"],
+                                         send_program=kw["send_program"], bank_msb=kw["bank_msb"],
+                                         bank_lsb=kw["bank_lsb"], port=kw["port"], channel=kw["channel"])
                 if self._midi_recording:
                     b = self._midi_rec_start_beat + max(0.0, ts - self._midi_rec_t0) * bpm / 60.0
                     try:
@@ -3000,6 +5559,9 @@ class MainWindow(QMainWindow):
                     except Exception:
                         onset = Fraction(round(b * 960), 960)
                     self._midi_active[pitch] = (onset, int(vel))
+                elif self._input_mode:
+                    # 键盘输入模式下：MIDI 按键直接按当前待输入时值把音高追加到目标音轨
+                    self._entry_insert_midi(pitch, max(1, int(vel)))
                 elif self._sel_box is not None and getattr(self._sel_box, "kind", "") == "note":
                     self._midi_replace_selected_pitch(pitch, int(vel))
                 else:
@@ -3084,7 +5646,15 @@ class MainWindow(QMainWindow):
         self.btn_play.update()
 
     def _total_seconds(self) -> float:
-        return float(self._total_beats) * 60.0 / max(20.0, float(self.score.bpm or 96.0))
+        try:
+            if self._total_sec > 0:
+                return float(self._total_sec)
+        except Exception:
+            pass
+        try:
+            return float(self._build_transport_plan().total_sec)
+        except Exception:
+            return float(self._total_beats) * 60.0 / max(20.0, float(self.score.bpm or 96.0))
 
     def _update_transport_idle(self):
         if self.player.playing or self._was_playing:
@@ -3093,21 +5663,30 @@ class MainWindow(QMainWindow):
             self._total_beats = float(self.score.total_beats)
         except Exception:
             self._total_beats = 0.0
+        try:
+            plan = self._build_transport_plan()
+            self._total_sec = float(plan.total_sec)
+        except Exception:
+            self._total_sec = self._total_beats * 60.0 / max(20.0, float(self.score.bpm or 96.0))
         if self._resume_beat > self._total_beats:
             self._resume_beat = 0.0
+        if self._play_pos_sec > self._total_sec + 1e-6 or self._play_pos_sec < 0:
+            self._play_pos_sec = 0.0
+        if self._total_sec <= 0:
+            self._play_pos_sec = 0.0
         self._setting_slider = True
         try:
-            beat = 0.0 if self._resume_beat <= 0 else self._resume_beat
-            self.slider.setValue(int(beat / max(self._total_beats, 1e-6) * 1000))
+            self.slider.setValue(int(self._play_pos_sec / max(self._total_sec, 1e-6) * 1000))
         finally:
             self._setting_slider = False
-        total = self._total_beats * 60.0 / max(20.0, float(self.score.bpm or 96.0))
-        cur = self._resume_beat * 60.0 / max(20.0, float(self.score.bpm or 96.0))
-        self.lbl_time.setText(f"{_fmt_time(cur)} / {_fmt_time(total)}")
+        self.lbl_time.setText(f"{_fmt_time(self._play_pos_sec)} / {_fmt_time(self._total_sec)}")
 
     def _toggle_play(self):
         if self.player.playing:
+            el = self.player.current_elapsed()
             beat = self.player.current_beat()
+            if el is not None:
+                self._play_pos_sec = float(el)
             if beat is not None:
                 self._resume_beat = float(beat)
             self._was_playing = False
@@ -3116,9 +5695,9 @@ class MainWindow(QMainWindow):
             self._set_play_button(False)
             self.canvas.clear_beat()
             self._last_scroll_target = None
-            self.status.showMessage(f"已暂停于 {_fmt_time(self._resume_beat * 60.0 / max(20.0, float(self.score.bpm or 96.0)))}", 2500)
+            self.status.showMessage(f"已暂停于 {_fmt_time(self._play_pos_sec)}", 2500)
             return
-        ok_tracks = [t for t in self.score.tracks if t.selected and t.notes]
+        ok_tracks = [t for t in self.score.tracks if t.selected and not t.muted and t.notes]
         if not ok_tracks:
             QMessageBox.information(self, "播放", "没有可播放的音轨。请先在左侧勾选至少一条音轨。")
             return
@@ -3126,10 +5705,19 @@ class MainWindow(QMainWindow):
         if total <= 0:
             QMessageBox.information(self, "播放", "乐谱里没有音符。")
             return
-        if self._resume_beat >= total - 1e-6 or self._resume_beat < 0:
+        try:
+            plan = self._build_transport_plan()
+            total_sec = float(plan.total_sec)
+        except Exception:
+            total_sec = total * 60.0 / max(20.0, float(self.score.bpm or 96.0))
+        if total_sec <= 1e-6:
+            QMessageBox.information(self, "播放", "乐谱里没有音符。")
+            return
+        if self._play_pos_sec >= total_sec - 1e-6 or self._play_pos_sec < 0:
+            self._play_pos_sec = 0.0
             self._resume_beat = 0.0
         try:
-            ok = self.player.play(self.score, self._resume_beat)
+            ok = self.player.play(self.score, from_sec=self._play_pos_sec)
         except Exception as e:
             QMessageBox.warning(self, "播放失败", f"无法打开系统 MIDI 音源：\n{e}\n\n请在播放栏右侧尝试切换“音源”，或确认系统已启用 Microsoft GS Wavetable Synth。")
             return
@@ -3137,6 +5725,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "播放", "没有可播放的音符。")
             return
         self._total_beats = total
+        self._total_sec = total_sec
         self._was_playing = True
         self._set_play_button(True)
         self._last_scroll_target = None
@@ -3152,6 +5741,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._resume_beat = 0.0
+        self._play_pos_sec = 0.0
         self._last_scroll_target = None
         self._set_play_button(False)
         self.canvas.clear_beat()
@@ -3162,15 +5752,17 @@ class MainWindow(QMainWindow):
         if self.player.playing:
             self._total_beats = float(self.score.total_beats)
             self._resume_beat = 0.0
+            self._play_pos_sec = 0.0
             self._last_scroll_target = None
             try:
-                if not self.player.play(self.score, 0.0):
+                if not self.player.play(self.score, from_sec=0.0):
                     self._finish_playback()
             except Exception:
                 self._finish_playback()
             self._show_beat(0.0)
             return
         self._resume_beat = 0.0
+        self._play_pos_sec = 0.0
         self._last_scroll_target = None
         self.canvas.clear_beat()
         self.scroll.verticalScrollBar().setValue(0)
@@ -3180,6 +5772,7 @@ class MainWindow(QMainWindow):
         self._tick_timer.stop()
         self._was_playing = False
         self._resume_beat = 0.0
+        self._play_pos_sec = 0.0
         self._last_scroll_target = None
         self._set_play_button(False)
         self.canvas.clear_beat()
@@ -3190,24 +5783,23 @@ class MainWindow(QMainWindow):
         if self._was_playing and not self.player.playing:
             self._finish_playback()
             return
+        el = self.player.current_elapsed()
         beat = self.player.current_beat()
-        if beat is None:
+        if el is None or beat is None:
             return
-        total = max(self._total_beats, 1e-6)
-        if beat >= total:
-            beat = total
+        total_sec = max(self._total_sec, 1e-6)
+        el = max(0.0, min(float(el), total_sec))
         if self._play_highlight:
-            self._show_beat(beat)
+            self._show_beat(float(beat))
         elif self._play_autoscroll:
-            self._auto_scroll(beat)
+            self._auto_scroll(float(beat))
         if not self._seeking:
             self._setting_slider = True
             try:
-                self.slider.setValue(int(min(1.0, beat / total) * 1000))
+                self.slider.setValue(int(min(1.0, el / total_sec) * 1000))
             finally:
                 self._setting_slider = False
-        fps = max(20.0, float(self.score.bpm or 96.0))
-        self.lbl_time.setText(f"{_fmt_time(beat * 60.0 / fps)} / {_fmt_time(total * 60.0 / fps)}")
+        self.lbl_time.setText(f"{_fmt_time(el)} / {_fmt_time(total_sec)}")
 
     def _show_beat(self, beat: float, scroll: bool = True):
         try:
@@ -3245,27 +5837,31 @@ class MainWindow(QMainWindow):
         self._seeking = True
 
     def _on_slider_moved(self, v: int):
-        total = max(self._total_beats, 1e-6)
-        fps = max(20.0, float(self.score.bpm or 96.0))
-        beat = v / 1000.0 * total
-        self.lbl_time.setText(f"{_fmt_time(beat * 60.0 / fps)} / {_fmt_time(total * 60.0 / fps)}")
+        total_sec = max(float(getattr(self, "_total_sec", 0.0) or 0.0), 1e-6)
+        el = max(0.0, min(1.0, v / 1000.0)) * total_sec
+        self.lbl_time.setText(f"{_fmt_time(el)} / {_fmt_time(total_sec)}")
 
     def _on_slider_released(self):
         self._seeking = False
         v = self.slider.value()
-        total = max(self._total_beats, 1e-6)
-        beat = v / 1000.0 * total
+        total_sec = max(float(getattr(self, "_total_sec", 0.0) or 0.0), 1e-6)
+        target_sec = max(0.0, min(1.0, v / 1000.0)) * total_sec
+        self._play_pos_sec = target_sec
+        try:
+            plan = self._build_transport_plan()
+            beat = float(plan.beat_at_time(target_sec)) if plan.measures else 0.0
+        except Exception:
+            beat = target_sec * max(20.0, float(self.score.bpm or 96.0)) / 60.0
+        self._resume_beat = beat
         if self.player.playing or self._was_playing:
-            self._resume_beat = beat
             self._last_scroll_target = None
             try:
-                if not self.player.play(self.score, beat):
+                if not self.player.play(self.score, from_sec=target_sec):
                     self._finish_playback()
             except Exception:
                 self._finish_playback()
             self._show_beat(beat)
         else:
-            self._resume_beat = beat
             if self._play_highlight:
                 try:
                     self.canvas.set_beat(beat, self._active_sources())

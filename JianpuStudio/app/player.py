@@ -10,7 +10,7 @@ from fractions import Fraction
 from typing import Optional
 
 from .midi_io import _channel_plan
-from .model import Score
+from .model import Score, resolve_instrument
 
 
 class MIDIOUTCAPSW(ctypes.Structure):
@@ -128,77 +128,210 @@ class PlaybackEngine:
         self.total_beats: float = 0.0
         self._t0: float = 0.0
         self._channels: dict[int, int] = {}
+        # v2.7.4：按音轨“端口”设置打开的额外 MIDI 输出设备（默认端口复用 self.midi）；
+        # 自定义音色库由主窗口在启动/保存设置时同步到这里，供播放/试听/导出解析音色。
+        self._extra_midis: dict[str, MidiOut] = {}
+        self._port_handles: dict[str, MidiOut] = {}
+        self.custom_instruments: list = []
+        self.port_warnings: list[str] = []
 
     # -------------------------------------------------------------- 状态
     @property
     def playing(self) -> bool:
         return self._playing
 
+    def current_elapsed(self) -> Optional[float]:
+        """当前演奏时间（秒，从 0 起计）。"""
+        if not self._playing:
+            return None
+        return float(getattr(self, "_play_base_sec", 0.0)) + (time.perf_counter() - self._t0)
+
     def current_beat(self) -> Optional[float]:
         if not self._playing:
             return None
-        el = time.perf_counter() - self._t0
-        return self.start_beat + el * self.bpm / 60.0
+        plan = getattr(self, "plan", None)
+        el = self.current_elapsed()
+        if plan is not None and getattr(plan, "measures", None):
+            return plan.beat_at_time(el)
+        return self.start_beat + (el or 0.0) * self.bpm / 60.0
 
     # -------------------------------------------------------------- 事件编排
+    @staticmethod
+    def _channel_mapping(tracks):
+        ports = [str(getattr(t, "midi_port", "") or "").strip() for t in tracks]
+        channel_by_id: dict[int, int] = {}
+        for pk in dict.fromkeys(ports):
+            idxs = [i for i, p in enumerate(ports) if p == pk]
+            sub = [tracks[i] for i in idxs]
+            chans = _channel_plan(sub)
+            for i, ch in zip(idxs, chans):
+                channel_by_id[id(tracks[i])] = ch
+        return ports, channel_by_id
+
+    def _setup_events(self, tracks, ports, channel_by_id):
+        setup: list[tuple] = []
+        for t, port in zip(tracks, ports):
+            ch = channel_by_id.get(id(t), 0)
+            if not t.is_drum:
+                res = resolve_instrument(t, self.custom_instruments)
+                if res.get("send_program"):
+                    bmsb = int(res.get("bank_msb", -1))
+                    blsb = int(res.get("bank_lsb", -1))
+                    if bmsb >= 0:
+                        setup.append((0.0, 1, port, 0xB0 | ch, 0, max(0, min(127, bmsb))))
+                    if blsb >= 0:
+                        setup.append((0.0, 1, port, 0xB0 | ch, 32, max(0, min(127, blsb))))
+                    setup.append((0.0, 1, port, 0xC0 | ch,
+                                  max(0, min(127, int(res.get("program", 0) or 0))), 0))
+        return setup
+
+    def _events_from_plan(self, score: Score, plan, tracks, ports, channel_by_id, from_sec: float = 0.0):
+        """把演奏计划（含反复展开、装饰音、力度/延长/换气）转成相对 from_sec 的 MIDI 事件。"""
+        setup = self._setup_events(tracks, ports, channel_by_id)
+        notes_ev: list[tuple] = []
+        for t, port in zip(tracks, ports):
+            try:
+                ti = next(k for k, x in enumerate(score.tracks) if x is t)
+            except StopIteration:
+                ti = -1
+            ch = channel_by_id.get(id(t), 0)
+            for pn in plan.notes_by_track.get(ti, []):
+                st_sec = plan.tick_to_sec(pn["start"])
+                en_sec = plan.tick_to_sec(pn["end"])
+                if en_sec <= from_sec + 1e-6:
+                    continue
+                if st_sec < from_sec:
+                    st_sec = from_sec
+                t_on = max(0.0, st_sec - from_sec)
+                t_off = max(t_on + 0.015, en_sec - from_sec)
+                pitch = int(pn["pitch"]) & 0x7F
+                vel = max(1, min(127, int(pn["vel"] or 80)))
+                notes_ev.append((t_on, 2, port, 0x90 | ch, pitch, vel))
+                notes_ev.append((t_off, 0, port, 0x80 | ch, pitch, 0))
+        events = setup + notes_ev
+        events.sort(key=lambda e: (e[0], e[1]))
+        return events
+
     def build_events(self, score: Score, from_beat: float = 0.0):
-        """返回 (events, total_beats)。events: [(time_sec, order, status, d1, d2)]。"""
+        """返回 (events, total_beats)。events: [(time_sec, order, port, status, d1, d2)]。
+
+        v2.7.5：事件由 PerformancePlan 生成——反复/房子已展开，速度变化按小节生效，
+        力度/渐强渐弱、重音、延长记号、换气与装饰音均作用于实际发声；
+        每个音轨仍支持独立端口、显式通道、GM/自定义音色。"""
+        from .performance import build_performance
         tracks = [t for t in score.tracks if t.selected and not t.muted and t.notes]
         if not tracks:
             return [], 0.0
-        channels = _channel_plan(tracks)
-        self._channels = {id(t): ch for t, ch in zip(tracks, channels)}
-        bpm = max(20.0, float(score.bpm or 96.0))
-        spb = 60.0 / bpm
-        fb = float(from_beat)
-        setup: list[tuple[float, int, int, int, int]] = []
-        notes_ev: list[tuple[float, int, int, int, int]] = []
-        end_beat = fb
-        for t, ch in zip(tracks, channels):
-            if not t.is_drum:
-                setup.append((0.0, 1, 0xC0 | ch, t.program & 0x7F, 0))
-            for n in t.notes:
-                if getattr(n, "grace", False):
-                    # 倚音：紧贴主音之前的极短装饰音
-                    main_b = float(n.start)
-                    if main_b > 0.08:
-                        st, en = main_b - 0.08, main_b
-                    else:
-                        st, en = 0.0, 0.08
-                    end_beat = max(end_beat, main_b)
-                else:
-                    st = float(n.start)
-                    en = float(n.end)
-                if en <= fb:
-                    continue
-                if st < fb:
-                    st = fb
-                vel = max(1, min(127, int(n.velocity or 80)))
-                t_on = max(0.0, (st - fb) * spb)
-                t_off = max(t_on + 0.02, (en - fb) * spb)
-                notes_ev.append((t_on, 2, 0x90 | ch, n.pitch & 0x7F, vel))
-                notes_ev.append((t_off, 0, 0x80 | ch, n.pitch & 0x7F, 0))
-                end_beat = max(end_beat, en)
-        events = setup + notes_ev
-        events.sort(key=lambda e: (e[0], e[1]))
-        return events, float(end_beat)
+        ports, channel_by_id = self._channel_mapping(tracks)
+        self._channels = {id(t): channel_by_id.get(id(t), 0) for t in tracks}
+        plan = build_performance(score, tracks)
+        self.plan = plan
+        from_sec = 0.0
+        if from_beat and from_beat > 0 and plan.measures:
+            from_sec = plan.first_time_for_beat(float(from_beat))
+        events = self._events_from_plan(score, plan, tracks, ports, channel_by_id, from_sec)
+        return events, float(score.total_beats)
+
+    # -------------------------------------------------------------- 多端口辅助
+    @staticmethod
+    def _match_device(port: str, devs: list[tuple[int, str]]) -> Optional[int]:
+        key = str(port or "").strip()
+        if not key:
+            return None
+        for did, name in devs:
+            if name == key:
+                return did
+        for did, name in devs:
+            base = name.split(" · ")[-1].strip()
+            if base == key or name.endswith(key):
+                return did
+        return None
+
+    def _close_extra_ports(self) -> None:
+        handles = list(self._extra_midis.values())
+        self._extra_midis.clear()
+        self._port_handles.clear()
+        for mo in handles:
+            try:
+                mo.close()
+            except Exception:
+                pass
+
+    def _open_port(self, port: str) -> MidiOut:
+        """解析并打开指定名称的 MIDI 输出端口；空名/找不到/打开失败时回退到主输出。"""
+        key = str(port or "").strip()
+        if not key:
+            return self.midi
+        if key in self._port_handles:
+            return self._port_handles[key]
+        try:
+            devs = self.midi.list_devices()
+        except Exception:
+            devs = []
+        did = self._match_device(key, devs)
+        if did is None or int(did) == int(self.device_id):
+            if key not in self.port_warnings and did is None:
+                self.port_warnings.append(f"未找到 MIDI 端口「{key}」，已改用当前默认输出")
+            self._port_handles[key] = self.midi
+            return self.midi
+        mo = MidiOut()
+        try:
+            mo.open(int(did))
+        except Exception:
+            if key not in self.port_warnings:
+                self.port_warnings.append(f"无法打开 MIDI 端口「{key}」，已改用当前默认输出")
+            self._port_handles[key] = self.midi
+            return self.midi
+        self._extra_midis[key] = mo
+        self._port_handles[key] = mo
+        return mo
+
+    def _prepare_ports(self, events) -> None:
+        self._close_extra_ports()
+        self.port_warnings = []
+        for e in events:
+            port = e[2] if len(e) > 2 else ""
+            if port and port not in self._port_handles:
+                self._open_port(port)
 
     # -------------------------------------------------------------- 播放控制
     def _ensure_open(self):
         if self.midi.handle is None:
             self.midi.open(self.device_id)
 
-    def play(self, score: Score, from_beat: float = 0.0) -> bool:
+    def play(self, score: Score, from_beat: float = 0.0, from_sec: Optional[float] = None) -> bool:
+        """从指定演奏时间（秒）或源拍位开始播放（含反复展开/变速/装饰音/力度）。"""
+        from .performance import build_performance
         self.stop()
-        events, end_beat = self.build_events(score, from_beat)
-        if not events:
+        tracks = [t for t in score.tracks if t.selected and not t.muted and t.notes]
+        if not tracks:
+            return False
+        ports, channel_by_id = self._channel_mapping(tracks)
+        self._channels = {id(t): channel_by_id.get(id(t), 0) for t in tracks}
+        plan = build_performance(score, tracks)
+        self.plan = plan
+        if not plan.measures:
+            return False
+        if from_sec is None:
+            from_sec = plan.first_time_for_beat(float(from_beat)) if from_beat and from_beat > 0 else 0.0
+        from_sec = max(0.0, min(float(from_sec), plan.total_sec))
+        events = self._events_from_plan(score, plan, tracks, ports, channel_by_id, from_sec)
+        if not any((e[3] & 0xF0) == 0x90 for e in events):
             return False
         self._ensure_open()
         self.midi.silence()
-        self.start_beat = float(from_beat)
-        self.bpm = max(20.0, float(score.bpm or 96.0))
-        self.total_beats = end_beat
-        total_sec = max(0.05, (end_beat - self.start_beat) * 60.0 / self.bpm)
+        self._prepare_ports(events)
+        for mo in self._extra_midis.values():
+            try:
+                mo.silence()
+            except Exception:
+                pass
+        self.start_beat = 0.0
+        self.bpm = plan.initial_bpm
+        self.total_beats = float(score.total_beats)
+        self._play_base_sec = from_sec
+        self._total_sec = plan.total_sec
+        total_sec = max(0.05, plan.total_sec - from_sec)
         self._stop.clear()
         self._t0 = time.perf_counter()
         self._playing = True
@@ -214,8 +347,9 @@ class PlaybackEngine:
             while not self._stop.is_set():
                 now = time.perf_counter() - t0
                 while idx < n and events[idx][0] <= now + 0.0005:
-                    _t, _o, st, d1, d2 = events[idx]
-                    self.midi.raw(st, d1, d2)
+                    _t, _o, port, st, d1, d2 = events[idx]
+                    out = self._port_handles.get(port, self.midi) if port else self.midi
+                    out.raw(st, d1, d2)
                     idx += 1
                 if idx >= n and now >= total_sec:
                     break
@@ -230,6 +364,11 @@ class PlaybackEngine:
                 self.midi.silence()
             except Exception:
                 pass
+            for mo in list(self._extra_midis.values()):
+                try:
+                    mo.silence()
+                except Exception:
+                    pass
             self._playing = False
 
     def stop(self):
@@ -244,9 +383,15 @@ class PlaybackEngine:
                 self.midi.silence()
         except Exception:
             pass
+        for mo in list(self._extra_midis.values()):
+            try:
+                mo.silence()
+            except Exception:
+                pass
 
     def close(self):
         self.stop()
+        self._close_extra_ports()
         try:
             self.midi.close()
         except Exception:
@@ -254,33 +399,53 @@ class PlaybackEngine:
 
     # -------------------------------------------------------------- 单音试听（界面点击音轨/音符时可用）
     def preview_note(self, program: int, pitch: int, velocity: int = 96, duration: float = 0.35,
-                     is_drum: bool = False):
+                     is_drum: bool = False, *, send_program: bool = True,
+                     bank_msb: int = -1, bank_lsb: int = -1, port: str = "",
+                     channel: Optional[int] = None):
         try:
             self._ensure_open()
         except Exception:
             return
-        ch = 9 if is_drum else 0
-        if not is_drum:
-            self.midi.raw(0xC0 | ch, program & 0x7F, 0)
-        self.midi.raw(0x90 | ch, pitch, velocity)
-        threading.Timer(duration, lambda: self.midi.raw(0x80 | ch, pitch, 0)).start()
+        out = self._open_port(port)
+        ch = (9 if is_drum else 0) if channel is None else max(0, min(15, int(channel)))
+        if not is_drum and send_program:
+            if int(bank_msb) >= 0:
+                out.raw(0xB0 | ch, 0, max(0, min(127, int(bank_msb))))
+            if int(bank_lsb) >= 0:
+                out.raw(0xB0 | ch, 32, max(0, min(127, int(bank_lsb))))
+            out.raw(0xC0 | ch, int(program or 0) & 0x7F, 0)
+        out.raw(0x90 | ch, int(pitch) & 0x7F, max(1, min(127, int(velocity or 96))))
+        threading.Timer(duration, lambda: out.raw(0x80 | ch, int(pitch) & 0x7F, 0)).start()
 
     # -------------------------------------------------------------- 实时发声（MIDI 键盘监听/录制试听用）
     LIVE_CHANNEL = 15
 
-    def live_note_on(self, pitch: int, velocity: int = 96, program: int = 0) -> None:
+    def live_note_on(self, pitch: int, velocity: int = 96, program: int = 0, *,
+                     send_program: bool = True, bank_msb: int = -1, bank_lsb: int = -1,
+                     port: str = "", channel: Optional[int] = None) -> None:
         try:
             self._ensure_open()
         except Exception:
             return
-        ch = self.LIVE_CHANNEL
-        self.midi.raw(0xC0 | ch, int(program or 0) & 0x7F, 0)
-        self.midi.raw(0x90 | ch, int(pitch) & 0x7F, max(1, min(127, int(velocity or 96))))
+        out = self._open_port(port)
+        ch = self.LIVE_CHANNEL if channel is None else max(0, min(15, int(channel)))
+        if send_program:
+            if int(bank_msb) >= 0:
+                out.raw(0xB0 | ch, 0, max(0, min(127, int(bank_msb))))
+            if int(bank_lsb) >= 0:
+                out.raw(0xB0 | ch, 32, max(0, min(127, int(bank_lsb))))
+            out.raw(0xC0 | ch, int(program or 0) & 0x7F, 0)
+        out.raw(0x90 | ch, int(pitch) & 0x7F, max(1, min(127, int(velocity or 96))))
+        self._live_ch = ch
+        self._live_port = str(port or "")
 
     def live_note_off(self, pitch: int) -> None:
         try:
-            if self.midi.handle is not None:
-                self.midi.raw(0x80 | self.LIVE_CHANNEL, int(pitch) & 0x7F, 0)
+            ch = int(getattr(self, "_live_ch", self.LIVE_CHANNEL))
+            port = getattr(self, "_live_port", "")
+            out = self._port_handles.get(port, self.midi) if port else self.midi
+            if out.handle is not None:
+                out.raw(0x80 | ch, int(pitch) & 0x7F, 0)
         except Exception:
             pass
 

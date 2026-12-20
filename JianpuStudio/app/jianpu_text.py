@@ -27,8 +27,9 @@ from __future__ import annotations
 import re
 from fractions import Fraction
 
-from .jianpu_line import build_line, build_lines, tuplet_ratio_for_count
-from .model import Note, Score, Track
+from .jianpu_line import (ORNAMENT_FROM_CODE, ORNAMENT_TO_CODE, build_line, build_lines,
+                           tuplet_ratio_for_count)
+from .model import TEMPO_TEXT_PRESETS, GM_NAMES_ZH, Note, Score, Track, gm_name
 from .theory import KEY_CHOICES, jianpu_to_pitch, parse_key
 
 DASH_TOKENS = {"-", "—", "–", "－", "−", "一"}
@@ -40,7 +41,61 @@ _HEADER_KEYS = {
     "拍号": "time", "time": "time", "timesignature": "time",
     "速度": "bpm", "bpm": "bpm", "tempo": "bpm",
     "副标题": "subtitle", "subtitle": "subtitle",
+    "括号": "bracket", "系统括号": "bracket", "连谱号": "bracket", "bracket": "bracket",
+    "小节": "min_measures", "小节数": "min_measures", "占位小节": "min_measures",
+    "分组": "groups", "组别样式": "groups", "groups": "groups",
 }
+
+# 每组括号样式：规范值 square / brace / none；未指定时默认 none（不括，v2.7 起不再有“默认括号”兜底）。
+# 注：解析阶段“未指定”保留空串 ""，由排版权在 opts.choir_bracket 的兜底值（默认/界面恒为 none）上解析。
+BRACKET_STYLE_ALIASES = {
+    "方括号": "square", "中括号": "square", "方": "square", "square": "square", "[]": "square",
+    "花括号": "brace", "大括号": "brace", "花": "brace", "brace": "brace", "{}": "brace",
+    "不括": "none", "无": "none", "none": "none", "off": "none", "不括入": "none",
+}
+BRACKET_STYLE_CN = {"square": "方括号", "brace": "花括号", "none": "不括", "": "不括"}
+_VALID_BRACKET_STYLES = ("square", "brace", "none")
+
+
+def parse_bracket_style(value: str) -> str | None:
+    """把“方括号 / 花括号 / 不括 / square / brace / none”等写法解析为规范值；无法识别返回 None。"""
+    s = (value or "").strip().lower()
+    if s in BRACKET_STYLE_ALIASES:
+        return BRACKET_STYLE_ALIASES[s]
+    return None
+
+
+def normalize_group_name(value) -> str:
+    """规整组别名：去首尾空白；空串回退为默认数字组 “1”。"""
+    s = str(value if value is not None else "").strip()
+    return s or "1"
+
+
+def group_is_text(value) -> bool:
+    """组别是否为需要在谱面显示的文字（纯数字组名只在内部使用，不显示在谱面上）。"""
+    s = normalize_group_name(value)
+    return not s.isdigit()
+
+
+def parse_group_styles(value: str, lineno: int = 0) -> dict:
+    """解析“分组: 1=方括号; 女声=花括号; 2=不括”头，返回 {组名: 样式}。"""
+    out: dict = {}
+    s = (value or "").strip()
+    if not s:
+        return out
+    for part in re.split(r"[;；,，]", s):
+        item = part.strip()
+        if not item:
+            continue
+        m = re.match(r"^(.*?)\s*[=＝]\s*(.+)$", item)
+        if not m:
+            raise JianpuParseError(f"分组格式应为 “组名=方括号/花括号/不括”（当前 “{item}”）", lineno)
+        g = normalize_group_name(m.group(1))
+        st = parse_bracket_style(m.group(2))
+        if st is None:
+            raise JianpuParseError(f"无法识别的括号样式 “{m.group(2)}”（可用：方括号 / 花括号 / 不括）", lineno)
+        out[g] = st
+    return out
 
 
 class JianpuParseError(ValueError):
@@ -56,13 +111,28 @@ def _normalize(s: str) -> str:
             .replace("＾", "^").replace("（", "(").replace("）", ")"))
 
 
+def _parse_pitch_spec(sp: str, orig: str, lineno: int) -> tuple[str, int, int]:
+    m = re.match(r"^([#b]?)([0-7])([',]*)$", sp)
+    if not m:
+        raise JianpuParseError(f"无法识别的音高 “{sp}”", lineno)
+    digit = int(m.group(2))
+    marks_oct = m.group(3)
+    return m.group(1), digit, marks_oct.count("'") - marks_oct.count(",")
+
+
 def _parse_token(tok: str, lineno: int):
-    """-> (is_rest, [(acc, digit, octave)], dur: Fraction, tie_out, is_grace, accent, fermata, breath)"""
+    """解析单个音符/休止/倚音记号。
+    -> (is_rest, pitches, dur, tie_out, is_grace, accent, fermata, breath,
+        ornaments:set, grace_long:bool, post_graces:list[(acc,digit,octv,long)])"""
     orig = tok
     is_grace = False
+    grace_long = False
     if tok.startswith("^"):
         is_grace = True
         tok = tok[1:]
+        if tok.startswith("l") or tok.startswith("L"):
+            grace_long = True
+            tok = tok[1:]
     if tok.startswith("["):
         end = tok.find("]")
         if end < 0:
@@ -80,15 +150,11 @@ def _parse_token(tok: str, lineno: int):
     pitches: list[tuple[str, int, int]] = []
     is_rest = False
     for sp in specs:
-        m = re.match(r"^([#b]?)([0-7])([',]*)$", sp)
-        if not m:
-            raise JianpuParseError(f"无法识别的音高 “{sp}”", lineno)
-        digit = int(m.group(2))
+        acc, digit, octv = _parse_pitch_spec(sp, orig, lineno)
         if digit == 0:
             is_rest = True
             continue
-        marks_oct = m.group(3)
-        pitches.append((m.group(1), digit, marks_oct.count("'") - marks_oct.count(",")))
+        pitches.append((acc, digit, octv))
 
     aug_dot = False
     underlines = 0
@@ -97,7 +163,12 @@ def _parse_token(tok: str, lineno: int):
     accent = False
     fermata = False
     breath = False
-    for ch in marks:
+    ornaments: set[str] = set()
+    post_graces: list[tuple[str, int, int, bool]] = []
+    i = 0
+    n = len(marks)
+    while i < n:
+        ch = marks[i]
         if ch == ".":
             aug_dot = True
         elif ch == "_":
@@ -112,13 +183,57 @@ def _parse_token(tok: str, lineno: int):
             breath = True
         elif ch in "-—–－−":
             extra += 1
+        elif ch == "^":
+            # 后倚音：^2、^l5'（写在主音之后，渲染在主音右上方）
+            j = i + 1
+            glong = False
+            if j < n and marks[j] in ("l", "L"):
+                glong = True
+                j += 1
+            gm = re.match(r"([#b]?)([1-7])([',]*)", marks[j:])
+            if not gm:
+                raise JianpuParseError(f"后倚音记号 “{orig}” 的 ^ 后面需要音高（如 1^2）", lineno)
+            post_graces.append((gm.group(1), int(gm.group(2)),
+                                gm.group(3).count("'") - gm.group(3).count(","), glong))
+            i = j + gm.end() - 1
+        elif ch == "↑" or ch == "↗":
+            ornaments.add("slide_up")
+        elif ch == "↓" or ch == "↘":
+            ornaments.add("slide_down")
+        elif ch == "/":
+            ornaments.add("slide_up")
+        elif ch == "\\":
+            ornaments.add("slide_down")
+        elif ch == "w":
+            ornaments.add("mordent")
+        elif ch == "W":
+            ornaments.add("mordent_lower")
+        elif ch == "x" or ch == "X":
+            ornaments.add("mordent_double")
+        elif ch == "t":
+            ornaments.add("trill")
+            if i + 1 < n and marks[i + 1] == "r":
+                i += 1
+        elif ch == "T":
+            ornaments.add("trill_long")
+        elif ch == "u":
+            ornaments.add("turn")
+        elif ch == "U":
+            ornaments.add("turn_inv")
         else:
             raise JianpuParseError(f"音符 “{orig}” 后面有无法识别的符号 “{ch}”", lineno)
+        i += 1
+
+    if is_grace and (ornaments or post_graces):
+        raise JianpuParseError(f"倚音记号 “{orig}” 不能再附加装饰音或后倚音", lineno)
+    if is_rest and (post_graces or ornaments):
+        raise JianpuParseError(f"休止符 “{orig}” 不能附加装饰音/倚音", lineno)
 
     base = {0: Fraction(1), 1: Fraction(1, 2), 2: Fraction(1, 4), 3: Fraction(1, 8),
             4: Fraction(1, 16), 5: Fraction(1, 32)}[min(underlines, 5)]
     dur = base * (Fraction(3, 2) if aug_dot else Fraction(1)) + extra
-    return is_rest, pitches, dur, tie_out, is_grace, accent, fermata, breath
+    return (is_rest, pitches, dur, tie_out, is_grace, accent, fermata, breath,
+            ornaments, grace_long, post_graces)
 
 
 def _tokenize_line(s: str) -> list[str]:
@@ -151,6 +266,10 @@ def _tokenize_line(s: str) -> list[str]:
                 while j < n and not s[j].isspace():
                     j += 1
                 tokens.append(s[i:j]); i = j; continue
+            if s.startswith("((", i):
+                flush(); tokens.append("(("); i += 2; continue
+            if s.startswith("))", i):
+                flush(); tokens.append("))"); i += 2; continue
         if ch == "[":
             depth += 1
             buf += ch
@@ -168,14 +287,16 @@ def _tokenize_line(s: str) -> list[str]:
     return tokens
 
 
-def _parse_section(score: Score, lines: list[tuple[int, str]]) -> list[Note]:
+def _parse_section(score: Score, lines: list[tuple[int, str]], track: Track | None = None) -> list[Note]:
     notes: list[Note] = []
     pos = Fraction(0)
     bar_start = Fraction(0)
     mlen = score.measure_len
+    tok_seq = 0
     last_notes: list[Note] | None = None
     has_last = False
     tie_pending: dict[int, Note] = {}
+    paren_stack: list[tuple[int, Fraction]] = []   # 前奏/片段无含义括号 (( ... )) 的起拍栈
     cur_tonic = score.tonic
     cur_flats = bool(score.use_flats)
 
@@ -201,7 +322,8 @@ def _parse_section(score: Score, lines: list[tuple[int, str]]) -> list[Note]:
             cur_tonic, cur_flats = int(best[1]), bool(best[2])
 
     def emit_event(pitches, dur, tie_out, is_rest, tok: str, lineno: int,
-                   accent: bool = False, fermata: bool = False, breath: bool = False):
+                   accent: bool = False, fermata: bool = False, breath: bool = False,
+                   ornaments=None, post_graces=None, seq: int = -1):
         """把单个音符/休止事件写入 notes 并推进拍位（dur 为实际时值）。"""
         nonlocal pos, last_notes, has_last, tie_pending
         if is_rest:
@@ -209,6 +331,8 @@ def _parse_section(score: Score, lines: list[tuple[int, str]]) -> list[Note]:
             last_notes, has_last = None, True
             tie_pending = {}
             return
+        orn_set = set(ornaments or ())
+        event_start = pos
         created: list[Note] = []
         for acc, digit, octv in pitches:
             pitch = jianpu_to_pitch(acc, digit, octv, cur_tonic)
@@ -224,11 +348,26 @@ def _parse_section(score: Score, lines: list[tuple[int, str]]) -> list[Note]:
                     prev.fermata = True
                 if breath:
                     prev.breath = True
+                if orn_set:
+                    prev.ornaments |= orn_set
+                if getattr(prev, "_tok_seq", -1) < 0:
+                    setattr(prev, "_tok_seq", seq)
                 created.append(prev)
             else:
-                n = Note(pitch=pitch, start=pos, dur=dur, accent=accent, fermata=fermata, breath=breath)
+                n = Note(pitch=pitch, start=pos, dur=dur, accent=accent, fermata=fermata, breath=breath,
+                         ornaments=set(orn_set))
+                setattr(n, "_tok_seq", seq)
                 notes.append(n)
                 created.append(n)
+        # 后倚音：以主音的起始拍挂在主音右上方（dur=0，不占拍位）
+        for accg, digitg, octg, glong in (post_graces or []):
+            pg = jianpu_to_pitch(accg, digitg, octg, cur_tonic)
+            if pg < 0 or pg > 127:
+                raise JianpuParseError(f"倚音音高超出 MIDI 范围（{tok}）", lineno)
+            pgn = Note(pitch=pg, start=event_start, dur=Fraction(0), grace=True,
+                       grace_after=True, grace_long=bool(glong))
+            setattr(pgn, "_tok_seq", seq)
+            notes.append(pgn)
         pos += dur
         tie_pending = {n.pitch: n for n in created} if tie_out else {}
         last_notes, has_last = created, True
@@ -240,6 +379,19 @@ def _parse_section(score: Score, lines: list[tuple[int, str]]) -> list[Note]:
     i = 0
     while i < len(tokline):
         lineno, tok = tokline[i]
+        # 前奏/片段无含义括号：(( ... )) —— 只作视觉标记，不参与节奏与播放；可跨小节、跨行。
+        if tok == "((":
+            paren_stack.append((lineno, pos))
+            i += 1
+            continue
+        if tok == "))":
+            if not paren_stack:
+                raise JianpuParseError("多余的右括号 ))（前面没有对应的前奏括号 ((）", lineno)
+            _l0, p_start = paren_stack.pop()
+            if track is not None and pos > p_start:
+                track.paren_ranges.append((p_start, pos))
+            i += 1
+            continue
         if tok == "||:":
             mnum = _mnum_now()
             if pos > bar_start:
@@ -280,14 +432,23 @@ def _parse_section(score: Score, lines: list[tuple[int, str]]) -> list[Note]:
             mark = tok[1:].strip()
             mnum = _mnum_now()
             low = mark.lower()
-            if re.match(r"^[12]\.?$", mark):
+            if re.match(r"^[1-9]\.?$", mark):
                 score.voltas[int(mnum)] = mark.rstrip(".") + "."
             elif low in ("ppp", "pp", "p", "mp", "mf", "f", "ff", "fff", "sfz", "sf", "fp"):
-                score.dynamics[int(mnum)] = low
+                if track is not None:
+                    track.dynamics[int(mnum)] = low
+                else:
+                    score.dynamics[int(mnum)] = low
             elif low in ("cresc", "渐强", "<"):
-                score.hairpins[int(mnum)] = "cresc"
+                if track is not None:
+                    track.hairpins[int(mnum)] = "cresc"
+                else:
+                    score.hairpins[int(mnum)] = "cresc"
             elif low in ("dim", "渐弱", "decresc", ">"):
-                score.hairpins[int(mnum)] = "dim"
+                if track is not None:
+                    track.hairpins[int(mnum)] = "dim"
+                else:
+                    score.hairpins[int(mnum)] = "dim"
             elif re.match(r"^转\s*1\s*=", mark):
                 mk = re.search(r"转\s*1\s*=\s*([#b]?[A-Ga-g][#b]?)", mark)
                 if mk:
@@ -331,37 +492,54 @@ def _parse_section(score: Score, lines: list[tuple[int, str]]) -> list[Note]:
             i += 1
             continue
         if tok == "(":
-            # 连音组：( a b c d e ) — 括号内音符/休止符数量 N 即连音数（3=三连音、5=五连音、7=七连音…），
-            # N 个音符合占 M 个同类音符时值（M 为小于 N 的最大 2 的幂），每个实际时值 = 记谱时值 × M/N
+            # 先判断是不是连音组：括号内恰好是 3/5/6/7… 个音符/休止符（不含小节线、延长线、嵌套括号）。
+            # 若不符合连音形态，则作为“前奏/片段无含义括号”的左括号（与 ... ) 成对，纯视觉标记）。
             j = i + 1
+            can_tup = True
             inner: list[tuple[int, str]] = []
             while j < len(tokline) and tokline[j][1] != ")":
-                if tokline[j][1] == "(":
-                    raise JianpuParseError("连音括号不能嵌套", lineno)
+                t2 = tokline[j][1]
+                if t2 in ("(", "((", "))", "|") or t2 in DASH_TOKENS:
+                    can_tup = False
+                    break
                 inner.append(tokline[j])
                 j += 1
-            if j >= len(tokline):
-                raise JianpuParseError("连音 “(” 缺少右括号 )", lineno)
-            n_tup = len(inner)
-            try:
-                _n, _m = tuplet_ratio_for_count(n_tup)
-            except ValueError:
-                raise JianpuParseError(
-                    f"连音括号内的音符/休止符数量必须大于 1 且不是 2 的幂（当前 {n_tup} 个；三连音写 3 个、五连音写 5 个、七连音写 7 个）",
-                    lineno)
+            parsed_inner = []
+            if can_tup and j < len(tokline) and tokline[j][1] == ")":
+                try:
+                    _n, _m = tuplet_ratio_for_count(len(inner))
+                    for ln2, t2 in inner:
+                        row = _parse_token(t2, ln2)
+                        if row[4]:
+                            raise ValueError("连音括号内不支持倚音记号")
+                        parsed_inner.append((ln2, t2, row))
+                except Exception:
+                    can_tup = False
+            else:
+                can_tup = False
+            if not can_tup:
+                paren_stack.append((lineno, pos))
+                i += 1
+                continue
             factor = Fraction(_m, _n)
-            for ln2, t2 in inner:
-                if t2 in DASH_TOKENS or t2 in ("|", ")"):
-                    raise JianpuParseError(f"连音括号内不能出现 “{t2}”", ln2)
-                is_rest, pitches, dur, tie_out, is_grace, accent, fermata, breath = _parse_token(t2, ln2)
-                if is_grace:
-                    raise JianpuParseError("连音括号内不支持倚音记号", ln2)
-                emit_event(pitches, dur * factor, tie_out, is_rest, t2, ln2, accent, fermata, breath)
+            for ln2, t2, row in parsed_inner:
+                (is_rest, pitches, dur, tie_out, is_grace, accent, fermata, breath,
+                 ornaments, _glong, post_graces) = row
+                emit_event(pitches, dur * factor, tie_out, is_rest, t2, ln2, accent, fermata, breath,
+                           ornaments, post_graces, seq=tok_seq)
+                tok_seq += 1
             i = j + 1
             continue
         if tok == ")":
-            raise JianpuParseError("多余的右括号 )（前面没有对应的连音左括号）", lineno)
-        is_rest, pitches, dur, tie_out, is_grace, accent, fermata, breath = _parse_token(tok, lineno)
+            if paren_stack:
+                _l0, p_start = paren_stack.pop()
+                if track is not None and pos > p_start:
+                    track.paren_ranges.append((p_start, pos))
+                i += 1
+                continue
+            raise JianpuParseError("多余的右括号 )（前面没有对应的连音左括号或前奏左括号）", lineno)
+        (is_rest, pitches, dur, tie_out, is_grace, accent, fermata, breath,
+         ornaments, grace_long, post_graces) = _parse_token(tok, lineno)
         if is_grace:
             if is_rest:
                 raise JianpuParseError(f"倚音记号 “{tok}” 不能是休止符", lineno)
@@ -369,11 +547,17 @@ def _parse_section(score: Score, lines: list[tuple[int, str]]) -> list[Note]:
                 pitch = jianpu_to_pitch(acc, digit, octv, cur_tonic)
                 if pitch < 0 or pitch > 127:
                     raise JianpuParseError(f"音高超出 MIDI 范围（{tok}）", lineno)
-                notes.append(Note(pitch=pitch, start=pos, dur=Fraction(0), grace=True))
+                notes.append(Note(pitch=pitch, start=pos, dur=Fraction(0), grace=True,
+                                  grace_long=bool(grace_long)))
             i += 1
             continue
-        emit_event(pitches, dur, tie_out, is_rest, tok, lineno, accent, fermata, breath)
+        emit_event(pitches, dur, tie_out, is_rest, tok, lineno, accent, fermata, breath,
+                   ornaments, post_graces, seq=tok_seq)
+        tok_seq += 1
         i += 1
+    if paren_stack:
+        _l0, _p0 = paren_stack[-1]
+        raise JianpuParseError("前奏/片段左括号 “((” 缺少右括号 ))", _l0)
     return notes
 
 
@@ -381,7 +565,13 @@ def parse_jianpu_text(text: str) -> Score:
     score = Score()
     sections: list[dict] = []
     current: dict | None = None
-    saw_section = False
+    bracket_spec: str | None = None
+    group_style_specs: dict = {}
+    saw_group_meta = False
+
+    def _new_section(name: str) -> dict:
+        return {"name": name, "lines": [], "lyrics": [], "group": None, "bracket_style": None,
+                "instrument": None, "port": None, "channel": -1}
 
     for lineno, raw in enumerate(text.splitlines(), 1):
         s = _normalize(raw.strip())
@@ -392,16 +582,49 @@ def parse_jianpu_text(text: str) -> Score:
         m = re.match(r"^歌词\s*[:：]\s*(.*)$", s)
         if m:
             if current is None:
-                current = {"name": "旋律", "lines": [], "lyrics": []}
+                current = _new_section("旋律")
                 sections.append(current)
             current.setdefault("lyrics", []).append(m.group(1).strip())
             continue
         m = re.match(r"^\[\s*(?:音轨|声部|track|trackname)\s*\]\s*(.*)$", s, re.I)
         if m:
             name = m.group(1).strip() or f"音轨 {len(sections) + 1}"
-            current = {"name": name, "lines": [], "lyrics": []}
+            current = _new_section(name)
             sections.append(current)
-            saw_section = True
+            continue
+        # 分节内元数据：组别 / 组括号样式（可写在 [音轨] 标题之后、正文之前）
+        m = re.match(r"^(?:组别|分组|group)\s*[:：]\s*(.*)$", s, re.I)
+        if m and current is not None:
+            current["group"] = normalize_group_name(m.group(1))
+            saw_group_meta = True
+            continue
+        m = re.match(r"^(?:括号|bracket)\s*[:：]\s*(.*)$", s, re.I)
+        if m and current is not None:
+            st = parse_bracket_style(m.group(1))
+            if st is None:
+                raise JianpuParseError(f"无法识别的括号样式 “{m.group(1).strip()}”（可用：方括号 / 花括号 / 不括）", lineno)
+            current["bracket_style"] = st
+            saw_group_meta = True
+            continue
+        # v2.7.4 分节内 MIDI 演奏设置：音色 / 输出端口 / 通道（可写在 [音轨] 后、正文前）
+        m = re.match(r"^(?:音色|乐器|instrument|program)\s*[:：]\s*(.*)$", s, re.I)
+        if m and current is not None:
+            current["instrument"] = m.group(1).strip()
+            continue
+        m = re.match(r"^(?:端口|输出端口|midi端口|port)\s*[:：]\s*(.*)$", s, re.I)
+        if m and current is not None:
+            current["port"] = m.group(1).strip()
+            continue
+        m = re.match(r"^(?:通道|midi通道|channel)\s*[:：]\s*(.*)$", s, re.I)
+        if m and current is not None:
+            chv = m.group(1).strip()
+            if chv.lower() in ("", "自动", "auto", "跟随", "跟随音源", "default", "默认"):
+                current["channel"] = -1
+            else:
+                cm = re.search(r"\d+", chv)
+                if not cm or not (1 <= int(cm.group(0)) <= 16):
+                    raise JianpuParseError(f"无法识别的 MIDI 通道 “{chv}”（应为 1-16 或“自动”）", lineno)
+                current["channel"] = int(cm.group(0)) - 1
             continue
         m = re.match(r"^([A-Za-z\u4e00-\u9fff]{1,8})\s*:\s*(.*)$", s)
         if m and m.group(1).strip().lower() in _HEADER_KEYS:
@@ -418,6 +641,16 @@ def parse_jianpu_text(text: str) -> Score:
                 if not parsed:
                     raise JianpuParseError(f"无法识别的调号 “{val}”，请写成 1=C、1=G、1=bB 之类", lineno)
                 score.tonic, score.use_flats = parsed
+            elif key == "bracket":
+                bracket_spec = val
+            elif key == "groups":
+                group_style_specs.update(parse_group_styles(val, lineno))
+                saw_group_meta = True
+            elif key == "min_measures":
+                mm = re.search(r"\d+", val)
+                if not mm or int(mm.group(0)) < 1:
+                    raise JianpuParseError(f"无法识别的小节数 “{val}”，请写成 小节: 4 之类", lineno)
+                score.min_measures = max(1, min(999, int(mm.group(0))))
             elif key == "time":
                 tm = re.search(r"(\d+)\s*/\s*(\d+)", val)
                 if not tm:
@@ -427,28 +660,75 @@ def parse_jianpu_text(text: str) -> Score:
                     raise JianpuParseError(f"拍号 “{val}” 超出支持范围", lineno)
                 score.time_num, score.time_den = num, den
             elif key == "bpm":
-                bm = re.search(r"\d+(?:\.\d+)?", val)
-                if not bm:
+                raw_val = val.strip()
+                bm = re.fullmatch(r"[♩=＝\s]*(\d+(?:\.\d+)?)\s*(?:bpm|拍/分)?\s*", raw_val, re.I)
+                if bm:
+                    bpm = float(bm.group(1))
+                    if not (20 <= bpm <= 320):
+                        raise JianpuParseError(f"速度 {bpm} 超出范围（20-320）", lineno)
+                    score.bpm = bpm
+                    score.tempo_text = ""
+                elif raw_val:
+                    # 文字速度描述（如“柔情的”“如歌的慢板”）：表头只显示文字，不显示 ♩=
+                    score.tempo_text = raw_val
+                    if raw_val in TEMPO_TEXT_PRESETS:
+                        score.bpm = float(TEMPO_TEXT_PRESETS[raw_val])
+                else:
                     raise JianpuParseError(f"无法识别的速度 “{val}”", lineno)
-                bpm = float(bm.group(0))
-                if not (20 <= bpm <= 320):
-                    raise JianpuParseError(f"速度 {bpm} 超出范围（20-320）", lineno)
-                score.bpm = bpm
             continue
         if current is None:
-            current = {"name": "旋律", "lines": [], "lyrics": []}
+            current = _new_section("旋律")
             sections.append(current)
         current["lines"].append((lineno, s))
 
-    if not sections or not any(sec["lines"] for sec in sections):
+    if not sections:
         raise JianpuParseError("没有找到可解析的简谱内容（正文示例：| 1 2 3 1 | 2 3 4 - |）")
 
     for sec in sections:
-        if not sec["lines"]:
-            continue
-        notes = _parse_section(score, sec["lines"])
+        group = normalize_group_name(sec.get("group"))
+        style = sec.get("bracket_style")
+        if style is None:
+            style = group_style_specs.get(group)  # 未指定分组括号样式时保留 ""（排版权兜底默认不括）
+        inst_raw = str(sec.get("instrument") or "").strip()
+        inst_mode, inst_custom, program = "auto", "", 0
+        if inst_raw:
+            low_inst = inst_raw.lower()
+            if low_inst in ("跟随音源", "跟随", "自动", "默认", "auto", "follow", "default"):
+                inst_mode, inst_custom = "auto", ""
+            elif inst_raw.startswith("@"):
+                nm = inst_raw[1:].strip()
+                if nm:
+                    inst_mode, inst_custom = "custom", nm
+            elif inst_raw in GM_NAMES_ZH:
+                inst_mode, program = "gm", GM_NAMES_ZH.index(inst_raw)
+            elif inst_raw == "钢琴":
+                inst_mode, program = "gm", 0
+            elif re.fullmatch(r"\d+", inst_raw):
+                pv = int(inst_raw)
+                if not (0 <= pv <= 127):
+                    raise JianpuParseError(f"GM 音色号 {pv} 超出 0-127（0=大钢琴）")
+                inst_mode, program = "gm", pv
+            else:
+                inst_mode, inst_custom = "custom", inst_raw
+        port_raw = str(sec.get("port") or "").strip()
+        if port_raw.lower() in ("", "跟随音源", "跟随", "自动", "默认", "auto", "default"):
+            midi_port = ""
+        else:
+            midi_port = port_raw
+        try:
+            midi_channel = int(sec.get("channel", -1))
+        except Exception:
+            midi_channel = -1
+        track = Track(name=sec["name"], program=program, notes=[], selected=True,
+                      group=group, bracket_style=style if style in _VALID_BRACKET_STYLES else "",
+                      instrument_mode=inst_mode, instrument_custom=inst_custom,
+                      midi_port=midi_port, midi_channel=midi_channel)
+        notes = _parse_section(score, sec["lines"], track) if sec["lines"] else []
+        track.notes = notes
         # 歌词：按音符事件（同起点的和弦视为一个事件，跳过倚音）顺序逐个分配
         lyr_lines = [ln.strip() for ln in (sec.get("lyrics") or []) if ln.strip()]
+        # v2.7.5：歌词行数即该轨歌词通道数（保留已插入但暂时为空/全占位的通道）
+        track.lyric_channels = max(1, len(lyr_lines))
         groups: dict = {}
         for nt in notes:
             if getattr(nt, "grace", False) or nt.dur <= 0:
@@ -475,10 +755,50 @@ def parse_jianpu_text(text: str) -> Score:
                     word = ""
                 for nt in groups[onset]:
                     nt.set_lyric_for_verse(verse_idx, word)
-        track = Track(name=sec["name"], program=0, notes=notes, selected=True)
         score.tracks.append(track)
     if not score.tracks:
         raise JianpuParseError("没有找到可解析的简谱内容")
+    # 兼容旧接口：Score.dynamics / hairpins 镜像第一音轨（多轨请读 Track 上的字段）
+    score.dynamics = dict(score.tracks[0].dynamics)
+    score.hairpins = dict(score.tracks[0].hairpins)
+    # 同组音轨共用一种括号样式：若组内某轨显式指定了样式，则同组其余音轨同步（第一个显式值优先）
+    group_explicit: dict = {}
+    for tr in score.tracks:
+        if tr.bracket_style in _VALID_BRACKET_STYLES:
+            group_explicit.setdefault(tr.group, tr.bracket_style)
+    for tr in score.tracks:
+        if tr.group in group_explicit:
+            tr.bracket_style = group_explicit[tr.group]
+    # 兼容旧版 “括号: 1 3” / “括号: 无” 头：仅在文本没有使用新的分组元数据时生效
+    if bracket_spec is not None and not saw_group_meta:
+        txt = bracket_spec.strip()
+        all_on = False
+        if txt in ("", "无", "none", "None", "0"):
+            nums: set[int] = set()
+        else:
+            nums = {int(x) for x in re.findall(r"\d+", txt)}
+            all_on = bool(score.tracks) and all((ti + 1) in nums for ti in range(len(score.tracks)))
+        if all_on:
+            for tr in score.tracks:
+                tr.group = "1"
+                tr.bracket_style = "square"
+        else:
+            run_id = 0
+            prev_inc = False
+            cur_group = "1"
+            for ti, tr in enumerate(score.tracks):
+                inc = (ti + 1) in nums
+                if inc:
+                    if not prev_inc:
+                        run_id += 1
+                        cur_group = str(run_id)
+                    tr.group = cur_group
+                    tr.bracket_style = "square"
+                else:
+                    run_id += 1
+                    tr.group = str(run_id)
+                    tr.bracket_style = "none"
+                prev_inc = inc
     return score
 
 
@@ -496,12 +816,62 @@ def score_to_text(score: Score, mode: str = "single") -> str:
     lines = [f"标题: {score.title}", f"作者: {score.author}"]
     if getattr(score, "subtitle", ""):
         lines.append(f"副标题: {score.subtitle}")
+    tempo_txt = (getattr(score, "tempo_text", "") or "").strip()
     lines += [f"调号: {label}", f"拍号: {score.time_num}/{score.time_den}",
-              f"速度: {score.bpm:g}", ""]
-    sel_tracks = [(i, t) for i, t in enumerate(score.tracks) if t.notes and t.selected]
+              f"速度: {tempo_txt if tempo_txt else format(score.bpm, 'g')}"]
+    if int(getattr(score, "min_measures", 0) or 0) > 0:
+        lines.append(f"小节: {int(score.min_measures)}")
+    sel_tracks = [(i, t) for i, t in enumerate(score.tracks) if t.selected]
     if not sel_tracks:
-        sel_tracks = [(i, t) for i, t in enumerate(score.tracks) if t.notes]
-    use_sections = (mode in ("multi", "choir")) or (len(sel_tracks) > 1)
+        sel_tracks = list(enumerate(score.tracks))
+
+    def _style_of(tr) -> str:
+        st = str(getattr(tr, "bracket_style", "") or "none")
+        return st if st in _VALID_BRACKET_STYLES else "none"
+
+    # 尽量沿用旧版 “括号: 1 3 / 无” 头（纯数字组、每段方括号/不括且相邻方括音轨同组时），
+    # 使旧文本与旧测试保持稳定；只要出现文字组名、花括号或相邻不同组，就输出新的“分组/组别”格式。
+    legacy_ok = True
+    _prev_on = False
+    _prev_g = None
+    for _i, _t in sel_tracks:
+        _g = normalize_group_name(getattr(_t, "group", "1"))
+        _st = _style_of(_t)
+        if group_is_text(_g) or _st == "brace":
+            legacy_ok = False
+            break
+        _on = (_st != "none")
+        if _on and _prev_on and _g != _prev_g:
+            legacy_ok = False
+            break
+        _prev_on = _on
+        _prev_g = _g
+    if legacy_ok and sel_tracks:
+        _all_on = all(_style_of(_t) != "none" for _i, _t in sel_tracks)
+        if _all_on and any(normalize_group_name(getattr(_t, "group", "1")) != "1" for _i, _t in sel_tracks):
+            legacy_ok = False
+    if legacy_ok:
+        if sel_tracks and any(_style_of(_t) == "none" for _i, _t in sel_tracks):
+            kept = [str(k + 1) for k, (_i, _t) in enumerate(sel_tracks) if _style_of(_t) != "none"]
+            lines.append("括号: " + (" ".join(kept) if kept else "无"))
+        group_style_order: dict = {}
+    else:
+        group_style_order = {}
+        for _i, _t in sel_tracks:
+            _g = normalize_group_name(getattr(_t, "group", "1"))
+            if _g not in group_style_order:
+                group_style_order[_g] = _style_of(_t)
+        if group_style_order:
+            lines.append("分组: " + "; ".join(f"{g}={BRACKET_STYLE_CN[st]}" for g, st in group_style_order.items()))
+    lines.append("")
+    use_sections = ((mode in ("multi", "choir", "score")) or (len(sel_tracks) > 1) or (not legacy_ok)
+                    or any(not _t.notes for _i, _t in sel_tracks)
+                    or any(getattr(_t, "name", "旋律") != "旋律" for _i, _t in sel_tracks)
+                    or any(str(getattr(_t, "instrument_mode", "auto") or "auto") != "auto"
+                           or getattr(_t, "instrument_custom", "")
+                           or getattr(_t, "midi_port", "")
+                           or int(getattr(_t, "midi_channel", -1) or -1) >= 0
+                           for _i, _t in sel_tracks))
 
     def _lyric_token(txt: str) -> str:
         if not txt:
@@ -536,22 +906,56 @@ def score_to_text(score: Score, mode: str = "single") -> str:
     def _emit(line_list: list[str], ln, tr, section: bool = False):
         if section:
             line_list.append(f"[音轨] {ln.name}")
-        max_v = 1
-        for nt in tr.notes:
+            if not legacy_ok:
+                _g = normalize_group_name(getattr(tr, "group", "1"))
+                if _g != "1":
+                    line_list.append(f"组别: {_g}")
+            _im = str(getattr(tr, "instrument_mode", "auto") or "auto")
+            if _im == "gm":
+                line_list.append(f"音色: {gm_name(int(getattr(tr, 'program', 0) or 0))}")
+            elif _im == "custom":
+                _cn = str(getattr(tr, "instrument_custom", "") or "").strip()
+                if _cn:
+                    line_list.append(f"音色: @{_cn}")
+            _mp = str(getattr(tr, "midi_port", "") or "").strip()
+            if _mp:
+                line_list.append(f"端口: {_mp}")
             try:
-                max_v = max(max_v, len(nt.all_lyrics()))
+                _mc = int(getattr(tr, "midi_channel", -1))
             except Exception:
-                pass
+                _mc = -1
+            if 0 <= _mc <= 15:
+                line_list.append(f"通道: {_mc + 1}")
+        try:
+            max_v = max(1, tr.lyric_verse_count())
+        except Exception:
+            max_v = 1
         for v in range(max_v):
-            _ly = _line_lyrics(ln, tr, v, force=(v < max_v - 1))
+            # 多通道时即使某通道暂时为空也输出一行占位，保证文本往返后通道数不丢
+            _ly = _line_lyrics(ln, tr, v, force=(max_v > 1))
             if _ly:
                 line_list.append("歌词: " + " ".join(_ly))
         kc_by_m = {int(kc[0]): kc for kc in (getattr(score, "key_changes", None) or [])}
         tc_by_m = {int(tc[0]): tc[1] for tc in (getattr(score, "tempo_changes", None) or [])}
+        any_track_marks = any(getattr(t_, "dynamics", None) or getattr(t_, "hairpins", None)
+                              for t_ in score.tracks)
+        if any_track_marks:
+            dyn_by_m = dict(getattr(tr, "dynamics", {}) or {})
+            hair_by_m = dict(getattr(tr, "hairpins", {}) or {})
+            if tr is score.tracks[0]:
+                for k_, v_ in (getattr(score, "dynamics", None) or {}).items():
+                    dyn_by_m.setdefault(k_, v_)
+                for k_, v_ in (getattr(score, "hairpins", None) or {}).items():
+                    hair_by_m.setdefault(k_, v_)
+        else:
+            dyn_by_m = dict(getattr(score, "dynamics", None) or {})
+            hair_by_m = dict(getattr(score, "hairpins", None) or {})
         chunks: list[str] = []
-        meas_seq = []
+        # 先把每个小节拆成可加括号标记的绘制单元（连音组整体一个单元），
+        # 再把该轨的 paren_ranges 映射到第一个/最后一个重叠单元上输出 (( ... ))。
+        meas_units: list[tuple[int, list[dict]]] = []
         for m in ln.measures:
-            toks: list[str] = []
+            units: list[dict] = []
             syms = m.symbols
             k = 0
             while k < len(syms):
@@ -562,13 +966,58 @@ def score_to_text(score: Score, mode: str = "single") -> str:
                         grp.append(syms[k])
                         k += 1
                     if len(grp) >= 2:
-                        toks.append("( " + " ".join(s.to_token() for s in grp) + " )")
+                        txt = "( " + " ".join(s.to_token() for s in grp) + " )"
+                        st_u = grp[0].start
+                        en_u = max(s.start + s.dur for s in grp)
                     else:
-                        toks.extend(s.to_token() for s in grp)
+                        txt = grp[0].to_token()
+                        st_u, en_u = grp[0].start, grp[0].start + grp[0].dur
+                    units.append({"start": Fraction(st_u), "end": Fraction(en_u), "text": txt,
+                                  "opens": 0, "closes": 0, "is_dash": False})
                 else:
-                    toks.append(syms[k].to_token())
+                    sy = syms[k]
+                    dur_sy = sy.dur if sy.kind == "dash" else sy.dur
+                    units.append({"start": Fraction(sy.start), "end": Fraction(sy.start) + Fraction(dur_sy or 0),
+                                  "text": sy.to_token(), "opens": 0, "closes": 0,
+                                  "is_dash": (getattr(sy, "kind", "") == "dash")})
                     k += 1
-            meas_seq.append((int(m.number), " ".join(toks)))
+            meas_units.append((int(m.number), units))
+        _ranges: list[tuple[Fraction, Fraction]] = []
+        for _rng in (getattr(tr, "paren_ranges", None) or []):
+            try:
+                _rs, _re = Fraction(_rng[0]), Fraction(_rng[1])
+            except Exception:
+                continue
+            if _re > _rs:
+                _ranges.append((_rs, _re))
+        for _rs, _re in sorted(set(_ranges)):
+            inside = []
+            for _mi, (_mn, _units) in enumerate(meas_units):
+                for _ui, _u in enumerate(_units):
+                    if _u["end"] > _rs and _u["start"] < _re:
+                        inside.append((_mi, _ui, _u["start"], _u["end"]))
+            if not inside:
+                continue
+            inside.sort(key=lambda x: (x[2], x[3]))
+            meas_units[inside[0][0]][1][inside[0][1]]["opens"] += 1
+            _lmi, _lui = inside[-1][0], inside[-1][1]
+            # 若结束音后面紧跟增时线（"-"），右括号必须放在增时线之后，
+            # 否则 “2 - ))” 变成 “2 )) -”，重新解析时括号终点会少算增时线时值。
+            _lunits = meas_units[_lmi][1]
+            while _lui + 1 < len(_lunits) and _lunits[_lui + 1].get("is_dash"):
+                _lui += 1
+            meas_units[_lmi][1][_lui]["closes"] += 1
+        meas_seq = []
+        for _mn, _units in meas_units:
+            toks: list[str] = []
+            for _u in _units:
+                _txt = _u["text"]
+                if _u["opens"]:
+                    _txt = ("(( " * _u["opens"]) + _txt
+                if _u["closes"]:
+                    _txt = _txt + (" ))" * _u["closes"])
+                toks.append(_txt)
+            meas_seq.append((_mn, " ".join(toks)))
         for mi, (mnum, body) in enumerate(meas_seq):
             pre: list[str] = []
             kc = kc_by_m.get(mnum)
@@ -582,10 +1031,10 @@ def score_to_text(score: Score, mode: str = "single") -> str:
                 pre.append(f"@♩={float(tc_by_m[mnum]):g}")
             if mnum in (getattr(score, "voltas", None) or {}):
                 pre.append("@" + str(score.voltas[mnum]))
-            if mnum in (getattr(score, "dynamics", None) or {}):
-                pre.append("@" + str(score.dynamics[mnum]))
-            if mnum in (getattr(score, "hairpins", None) or {}):
-                pre.append("@cresc" if score.hairpins[mnum] == "cresc" else "@dim")
+            if mnum in dyn_by_m:
+                pre.append("@" + str(dyn_by_m[mnum]))
+            if mnum in hair_by_m:
+                pre.append("@cresc" if hair_by_m[mnum] == "cresc" else "@dim")
             if mnum in (getattr(score, "repeat_start", None) or set()):
                 pre.append("||:")
             chunk = " ".join(pre + [body])

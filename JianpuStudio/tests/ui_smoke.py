@@ -129,7 +129,8 @@ def s10():
     win.title_edit.setText("茉莉花 · 测试标题")
     win.title_edit.textEdited.emit(win.title_edit.text())
     win.key_combo.setCurrentIndex(win.key_combo.findText("1=C"))
-    win.bpm_spin.setValue(100)
+    win.tempo_combo.setCurrentText("♩=100")
+    win.tempo_combo.currentTextChanged.emit(win.tempo_combo.currentText())
     results.append(("meta", win.score.title, win.score.tonic, win.score.bpm))
 
 
@@ -160,7 +161,8 @@ def s12():
     win.title_edit.setText("茉莉花（片段）")
     win.title_edit.textEdited.emit(win.title_edit.text())
     win.key_combo.setCurrentIndex(win.key_combo.findText("1=bE"))
-    win.bpm_spin.setValue(82)
+    win.tempo_combo.setCurrentText("♩=82")
+    win.tempo_combo.currentTextChanged.emit(win.tempo_combo.currentText())
     # 重新全选音轨
     win._set_all_tracks(True)
 
