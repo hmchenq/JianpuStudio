@@ -3129,6 +3129,10 @@ class _LayoutEngine:
 
 def layout_score(score: Score, opts: RenderOptions, mode: str = "multi",
                  lines: Optional[list[JLine]] = None) -> LayoutResult:
+    # v2.8：第 5 种输出方式“五线谱总谱”走独立模块，原有 4 种简谱模式完全不变。
+    if mode == "staff":
+        from .staff_layout import layout_staff_score
+        return layout_staff_score(score, opts)
     if lines is None:
         sel_n = len([t for t in score.tracks if t.selected and t.notes])
         pad_other = bool(mode in ("multi", "choir", "score") and getattr(opts, "pad_other_tracks", True) and sel_n > 1)

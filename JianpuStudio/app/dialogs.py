@@ -21,7 +21,8 @@ from .model import (CUSTOM_INSTRUMENTS_KEY, format_custom_instruments, load_cust
                     parse_custom_instruments)
 from .ocr_api import check_connection, recognize_api
 from .ocr_common import RecognizeResult
-from .ocr_local import RecognizeError, recognize_local
+from .ocr_local import (OCR_CLS_KEY, OCR_DET_KEY, OCR_REC_KEY, RecognizeError, describe_local_ocr_config,
+                        recognize_local, test_local_ocr_engine, validate_local_ocr_paths)
 
 API_BASE_KEY = "api/base_url"
 API_KEY_KEY = "api/api_key"
@@ -86,7 +87,7 @@ class RecognizeDialog(QDialog):
         eng_title = QLabel("② 选择识别引擎")
         eng_title.setObjectName("sectionTitle")
         right.addWidget(eng_title)
-        self.radio_local = QRadioButton("本地模型（离线，内置轻量 OCR）")
+        self.radio_local = QRadioButton("本地模型（离线，内置或自定义本地 OCR 小模型）")
         self.radio_api = QRadioButton("外接视觉模型（OpenAI 兼容 API）")
         self.radio_local.setChecked(True)
         self._eng_group = QButtonGroup(self)
@@ -95,6 +96,8 @@ class RecognizeDialog(QDialog):
         right.addWidget(self.radio_local)
         self.lbl_local_hint = QLabel("适合清晰的印刷/电子版简谱（白底或深底均可）：识别标题、作者、调号、拍号、速度与单声部旋律，"
                                      "支持减时线、附点、八度点、和弦；上下叠写的多声部行会被跳过。照片、手写谱建议用外接模型。\n"
+                                     + describe_local_ocr_config()
+                                     + "\n可在“设置 → 本地 OCR 模型”中按路径切换为其它 RapidOCR 兼容的本地 ONNX 小模型。\n"
                                      "本地 OCR：RapidOCR（PP-OCRv3，Apache-2.0）；模型权重版权归百度及/或 PaddleOCR 权利方所有。")
         self.lbl_local_hint.setWordWrap(True)
         self.lbl_local_hint.setObjectName("hint")
@@ -422,8 +425,81 @@ class KeyRecordButton(QPushButton):
         super().focusOutEvent(event)
 
 
+class StaffTrackDialog(QDialog):
+    """单条音轨的五线谱设置：谱号（自动/高音/低音）、同谱表组、大谱表组。"""
+
+    def __init__(self, parent=None, track=None, staff_parts: list[str] | None = None,
+                 grand_parts: list[str] | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("五线谱设置 · " + (getattr(track, "name", "") or "音轨"))
+        self.setModal(True)
+        self.setMinimumWidth(460)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+        tip = QLabel("这些设置只影响“五线谱总谱”输出方式，不改变简谱、音轨数据、播放与 MIDI 导出。\n"
+                     "同谱表/大谱表通过“组名”关联：相邻音轨填写相同组名才会合并。")
+        tip.setObjectName("hint")
+        tip.setWordWrap(True)
+        root.addWidget(tip)
+        form = QFormLayout()
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(10)
+        self.cb_clef = QComboBox()
+        self.cb_clef.addItem("自动（按音域选择高音/低音谱号）", "auto")
+        self.cb_clef.addItem("高音谱号（G 谱号）", "treble")
+        self.cb_clef.addItem("低音谱号（F 谱号）", "bass")
+        cur_clef = str(getattr(track, "staff_clef", "auto") or "auto")
+        idx = self.cb_clef.findData(cur_clef)
+        self.cb_clef.setCurrentIndex(idx if idx >= 0 else 0)
+        form.addRow("谱号", self.cb_clef)
+        self.cb_staff_part = QComboBox()
+        self.cb_staff_part.setEditable(True)
+        self.cb_staff_part.addItem("")
+        for p in sorted(set(x for x in (staff_parts or []) if x)):
+            if self.cb_staff_part.findText(p) < 0:
+                self.cb_staff_part.addItem(p)
+        self.cb_staff_part.setCurrentText(str(getattr(track, "staff_part", "") or ""))
+        self.cb_staff_part.lineEdit().setPlaceholderText("留空 = 独立谱表；如 S1 / 弦乐组")
+        form.addRow("同谱表组", self.cb_staff_part)
+        self.cb_grand_part = QComboBox()
+        self.cb_grand_part.setEditable(True)
+        self.cb_grand_part.addItem("")
+        for p in sorted(set(x for x in (grand_parts or []) if x)):
+            if self.cb_grand_part.findText(p) < 0:
+                self.cb_grand_part.addItem(p)
+        self.cb_grand_part.setCurrentText(str(getattr(track, "grand_part", "") or ""))
+        self.cb_grand_part.lineEdit().setPlaceholderText("留空 = 不用大谱表；如 P1（钢琴右手+左手）")
+        form.addRow("大谱表组", self.cb_grand_part)
+        root.addLayout(form)
+        hint = QLabel("· 同谱表：相邻且同组的音轨合并到同一张五线谱，多个声部用符干上/下区分，歌词按轨分行。\n"
+                      "· 大谱表：相邻且同组的谱表用左侧花括号连接并共用贯穿小节线（如钢琴右手高音谱表 + 左手低音谱表）；"
+                      "可再给左右手分别设置“同谱表组”以叠加多声部。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        btn_cancel = QPushButton("取消")
+        btn_cancel.clicked.connect(self.reject)
+        btn_ok = QPushButton("确定")
+        btn_ok.setObjectName("primary")
+        btn_ok.clicked.connect(self.accept)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_ok)
+        root.addLayout(btns)
+
+    def values(self) -> tuple[str, str, str]:
+        clef = str(self.cb_clef.currentData() or "auto")
+        if clef not in ("auto", "treble", "bass"):
+            clef = "auto"
+        return (clef,
+                (self.cb_staff_part.currentText() or "").strip(),
+                (self.cb_grand_part.currentText() or "").strip())
+
+
 class SettingsDialog(QDialog):
-    """设置：常规（外接视觉模型接口 / 导出 / 播放）+ 简谱输入按键 + MIDI 音色。"""
+    """设置：常规（外接视觉模型接口 / 导出 / 播放）+ 简谱输入按键 + MIDI 音色 + 本地 OCR。"""
 
     def __init__(self, parent=None, settings: QSettings | None = None,
                  tracks: list | None = None, devices: list | None = None):
@@ -446,11 +522,20 @@ class SettingsDialog(QDialog):
         self.tabs = QTabWidget()
         root.addWidget(self.tabs, 1)
 
-        # ================= 页签 1：常规
+        # ================= 页签 1：常规（可滚动，容纳识别模型/本地 OCR/导出/播放）
         tab_gen = QWidget()
-        lg = QVBoxLayout(tab_gen)
+        lg_outer = QVBoxLayout(tab_gen)
+        lg_outer.setContentsMargins(0, 0, 0, 0)
+        lg_outer.setSpacing(0)
+        _gen_scroll = QScrollArea()
+        _gen_scroll.setWidgetResizable(True)
+        _gen_scroll.setFrameShape(QFrame.NoFrame)
+        _gen_holder = QWidget()
+        lg = QVBoxLayout(_gen_holder)
         lg.setContentsMargins(10, 10, 10, 10)
         lg.setSpacing(10)
+        _gen_scroll.setWidget(_gen_holder)
+        lg_outer.addWidget(_gen_scroll)
         g_api = QGroupBox("图片识别 · 外接视觉模型（OpenAI 兼容接口）")
         lv = QVBoxLayout(g_api)
         lv.setSpacing(8)
@@ -659,6 +744,61 @@ class SettingsDialog(QDialog):
         lm.addWidget(g_lib, 1)
         self.tabs.addTab(tab_midi, "  MIDI 音色  ")
 
+        # ================= 本地 OCR 小模型（按路径切换）——并入“常规”页签，保持原有 3 个页签结构
+        g_ocr = QGroupBox("本地 OCR 模型文件（RapidOCR 兼容 ONNX）")
+        fo = QVBoxLayout(g_ocr)
+        fo.setSpacing(8)
+        self.ed_ocr_det = QLineEdit(str(self.settings.value(OCR_DET_KEY, "") or ""))
+        self.ed_ocr_det.setPlaceholderText("留空 = 内置 PP-OCRv3 文字检测模型（*.onnx 路径）")
+        self.ed_ocr_rec = QLineEdit(str(self.settings.value(OCR_REC_KEY, "") or ""))
+        self.ed_ocr_rec.setPlaceholderText("留空 = 内置 PP-OCRv3 文字识别模型（*.onnx 路径）")
+        self.ed_ocr_cls = QLineEdit(str(self.settings.value(OCR_CLS_KEY, "") or ""))
+        self.ed_ocr_cls.setPlaceholderText("留空 = 内置方向分类模型（*.onnx 路径，可留空）")
+
+        def _ocr_path_row(edit: QLineEdit) -> QWidget:
+            w = QWidget()
+            hb = QHBoxLayout(w)
+            hb.setContentsMargins(0, 0, 0, 0)
+            hb.setSpacing(6)
+            hb.addWidget(edit, 1)
+            btn = QPushButton("浏览…")
+            btn.clicked.connect(lambda _c=False, e=edit: self._browse_ocr_model(e))
+            hb.addWidget(btn)
+            btn_clr = QPushButton("清除")
+            btn_clr.clicked.connect(lambda _c=False, e=edit: e.clear())
+            hb.addWidget(btn_clr)
+            return w
+
+        form_ocr = QFormLayout()
+        form_ocr.setHorizontalSpacing(12)
+        form_ocr.setVerticalSpacing(8)
+        form_ocr.addRow("检测模型 det", _ocr_path_row(self.ed_ocr_det))
+        form_ocr.addRow("识别模型 rec", _ocr_path_row(self.ed_ocr_rec))
+        form_ocr.addRow("方向分类 cls", _ocr_path_row(self.ed_ocr_cls))
+        fo.addLayout(form_ocr)
+        row_ot = QHBoxLayout()
+        self.btn_ocr_test = QPushButton("测试加载")
+        self.btn_ocr_test.clicked.connect(self._test_local_ocr)
+        self.btn_ocr_reset = QPushButton("恢复内置模型")
+        self.btn_ocr_reset.clicked.connect(self._reset_local_ocr)
+        self.lbl_ocr_test = QLabel("")
+        self.lbl_ocr_test.setObjectName("hint")
+        self.lbl_ocr_test.setWordWrap(True)
+        row_ot.addWidget(self.btn_ocr_test)
+        row_ot.addWidget(self.btn_ocr_reset)
+        row_ot.addWidget(self.lbl_ocr_test, 1)
+        fo.addLayout(row_ot)
+        hint_ocr = QLabel("· 留空表示使用软件内置的 PP-OCRv3 轻量模型；填写后按路径加载你提供的本地其它 OCR 小模型。\n"
+                          "· 检测 / 识别 / 方向分类可只替换其中一项或多项，未填写的项继续使用内置模型。\n"
+                          "· 需要 RapidOCR 兼容的 ONNX 模型（通常为 PP-OCRv3 / PP-OCRv4 的 det、rec、cls 模型）；"
+                          "识别模型需带配套字符字典元数据，否则可能输出乱码或加载失败。\n"
+                          "· 点击“测试加载”会马上尝试构建引擎；点击“保存”后生效，可在“识别图片 → 本地模型”中看到当前使用的模型。\n"
+                          "· 自定义模型的来源与授权由提供方负责；简谱工坊不随包分发你自定义的模型文件。")
+        hint_ocr.setObjectName("hint")
+        hint_ocr.setWordWrap(True)
+        fo.addWidget(hint_ocr)
+        lg.insertWidget(1, g_ocr)
+
         btns = QHBoxLayout()
         btns.addStretch(1)
         btn_ok = QPushButton("保存")
@@ -706,6 +846,34 @@ class SettingsDialog(QDialog):
         self._sync_key_buttons()
         self.lbl_key_msg.setText("已恢复默认按键（点击“保存”后生效）。")
 
+    def _browse_ocr_model(self, edit: QLineEdit):
+        cur = (edit.text() or "").strip()
+        start = os.path.dirname(cur) if cur and os.path.isdir(os.path.dirname(cur)) else str(
+            self.settings.value("last_dir/ocr_model", "") or os.path.expanduser("~"))
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 ONNX 模型文件", start,
+            "ONNX 模型 (*.onnx);;所有文件 (*.*)")
+        if path:
+            edit.setText(path)
+            self.settings.setValue("last_dir/ocr_model", os.path.dirname(path))
+
+    def _test_local_ocr(self):
+        self.lbl_ocr_test.setStyleSheet("color:#7A8194;")
+        self.lbl_ocr_test.setText("正在测试加载本地 OCR 模型…")
+        QApplication.processEvents()
+        ok, msg = test_local_ocr_engine(self.ed_ocr_det.text().strip(),
+                                        self.ed_ocr_rec.text().strip(),
+                                        self.ed_ocr_cls.text().strip())
+        self.lbl_ocr_test.setStyleSheet("color:#0E9F6E;" if ok else "color:#DC2626;")
+        self.lbl_ocr_test.setText(msg)
+
+    def _reset_local_ocr(self):
+        self.ed_ocr_det.clear()
+        self.ed_ocr_rec.clear()
+        self.ed_ocr_cls.clear()
+        self.lbl_ocr_test.setStyleSheet("color:#7A8194;")
+        self.lbl_ocr_test.setText("已恢复为内置模型（点击“保存”后生效）。")
+
     def _test(self):
         self.lbl_test.setStyleSheet("color:#7A8194;")
         self.lbl_test.setText("正在测试连接…")
@@ -721,6 +889,14 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "自定义音色库格式有误", str(e))
             self.tabs.setCurrentIndex(2)
             return
+        try:
+            validate_local_ocr_paths(self.ed_ocr_det.text().strip(),
+                                     self.ed_ocr_rec.text().strip(),
+                                     self.ed_ocr_cls.text().strip())
+        except ValueError as e:
+            QMessageBox.warning(self, "本地 OCR 模型路径有误", str(e))
+            self.tabs.setCurrentIndex(0)
+            return
         super().accept()
 
     def save(self) -> dict:
@@ -732,6 +908,9 @@ class SettingsDialog(QDialog):
             EXPORT_SCALE_KEY: float(self.cb_scale.currentData()),
             "play/highlight": bool(self.cb_hl.isChecked()),
             "play/autoscroll": bool(self.cb_scroll.isChecked()),
+            OCR_DET_KEY: self.ed_ocr_det.text().strip(),
+            OCR_REC_KEY: self.ed_ocr_rec.text().strip(),
+            OCR_CLS_KEY: self.ed_ocr_cls.text().strip(),
         }
         for k, v in vals.items():
             self.settings.setValue(k, v)
@@ -794,7 +973,7 @@ def help_html() -> str:
     <p><b>一、打开与导入</b></p>
     <ul>
       <li><b>打开 MIDI</b>：工具栏“打开 MIDI”支持 .mid / .midi，自动读取曲名、调号、拍号、速度、音轨与音色；中文字符（GBK/UTF-8）会自动处理。</li>
-      <li><b>识别图片</b>：把简谱图片（PNG/JPG 等）拖进窗口，或点击“识别图片”，可选<b>本地离线模型</b>或<b>外接视觉模型</b>；识别结果可手动修正后再“应用到乐谱”。</li>
+      <li><b>识别图片</b>：把简谱图片（PNG/JPG 等）拖进窗口，或点击“识别图片”，可选<b>本地离线模型</b>或<b>外接视觉模型</b>；识别结果可手动修正后再“应用到乐谱”。<b>切换本地 OCR 模型（v2.8）</b>：在“设置 → 常规 → 本地 OCR 模型文件”可分别填写 RapidOCR 兼容的本地检测 / 识别 / 方向分类 ONNX 模型路径（仅填需要的项，留空沿用内置 PP-OCRv3 模型），可直接“浏览…”选择文件并“测试模型”确认可加载；保存后下次识别立即生效。</li>
       <li><b>拖拽</b>：可直接把 MIDI、简谱文本(.txt)、图片拖入主窗口。</li>
     </ul>
 
@@ -853,8 +1032,16 @@ def help_html() -> str:
     <p><b>三、音轨与单轨/多轨输出</b></p>
     <ul>
       <li>左侧“音轨”列表可逐条勾选参与<b>预览、播放、导出</b>的音轨。</li>
-      <li>“输出方式”可选四种：<b>多轨分行</b>（每条音轨各自成谱，依次换行）、<b>单轨合并</b>（所选音轨合成一个声部，适合只看旋律或和弦；同一列里持续和弦音与重新起音的旋律同音相遇时，新起音的旋律音不再误加延音线，而持续和弦仍按原规则延续；v2.7.6–v2.7.7 修正：单轨合并的时值间距按合并时间网格的真实拍长计算，与多轨分行 / 合唱总谱 / 总谱模式的时值比例一致；每条所选音轨按顺序固定占自己的声部行（四声部合唱即第 1/2/3/4 轨固定在第 0/1/2/3 行；复音轨的和弦音占本轨自己的行段、按音高从高到低排列），同拍同音高的不同音轨各自保留，每一轨的数字、减时线、附点、增时线与时值都和该轨在多轨分行 / 合唱总谱 / 总谱模式中完全一致，不再按音高混排各轨）、<b>合唱总谱</b>（所选音轨在同一系统内自上而下纵向对齐：左侧绘制连括号与声部标签，女高 / 女低 / 男高 / 男低自动缩写为 S. / A. / T. / B.，其余音轨显示原名；各声部小节线与音符纵向对齐，每条音轨的歌词排在该轨音符正下方，多段歌词在该轨下方上下排列；反复、房子、转调、变速等结构记号统一标在首声部上方，力度 / 渐强渐弱则分别画在各自声部上方；v2.7.4 起启用“齐唱转分轨 / 按发声自动显隐声部”）、<b>总谱模式</b>（v2.7.5 新增：同样的多声部纵向对齐总谱，但固定显示全部所选声部，不自动隐藏无发声音符的声部，适合普通乐器 / 合奏总谱）。<b>系统括号与分组（v2.7 新版）</b>：已移除左侧“默认括号”控件，新组和未设置括号的音轨<b>默认不括</b>；每条音轨行第二行是圆角<b>组别胶囊</b>与<b>括号下拉</b>——组别胶囊默认显示“组 1 ▾”（纯数字组名只在内部使用、<b>不显示在谱面上</b>），点击胶囊才弹出编辑 / 选择面板，可直接输入文字组名（如“高声部”“低声部”，文字会写在对应括号左侧）或点选已有组；括号下拉可选<b>方括号</b>、<b>花括号</b>、<b>不括</b>。<b>同组自动同步</b>：同一谱可有多个组，每组各自使用一个括号，同组所有音轨的括号样式自动保持一致，并随音轨上下顺序连续合并绘制；不同组可以使用不同括号（例如高声部用方括号、低声部用花括号），把某轨设成“不括”则该组不画括号。v2.7.3 起按专业总谱样张重绘：方括号竖脊紧贴系统竖线，上下长燕尾越过竖线收成细尖；花括号更修长饱满，尖端搭在系统竖线上、竖脊与方括号上下对齐，中部尖角略向左探出；均按整组高度矢量绘制。每行（系统）头部有一条<b>贯穿整行的连续细竖线</b>，从首声部顶部连通到末声部底部，括号统一锚定在这条竖线旁，组别文字写在括号左侧并留出呼吸间距。简谱文本头部对应 <code>分组:</code> 与各音轨的 <code>组别:</code> / <code>括号:</code> 字段（详见第二节），旧写法 <code>括号: 1 3</code> / <code>括号: 无</code> 仍兼容。<b>调整音轨顺序</b>：按住每条音轨行左侧的 <b>≡</b> 拖动手柄上下拖动即可改变音轨顺序，合唱总谱与多轨分行都按音轨列表的新顺序排列，组别、括号、力度、歌词设置跟随原音轨移动。</li>
-      <li><b>音轨行操作（v2.7）</b>：每条音轨行显示两行——第一行是拖动柄、选择框、可直接点击修改的<b>音轨名</b>（回车或失焦保存，留空自动恢复“音轨 N”）、<b>词</b> 歌词按钮与 <b>▶</b> 试听；第二行是<b>组别胶囊</b>（点击弹出编辑 / 选择面板）与<b>括号</b>下拉，下面一行小字显示音色、音符数与拍数（键盘输入时会实时刷新）。<b>工具栏“新建简谱”（Ctrl+N）</b>可一键从空白开始：默认创建 1 条“旋律”轨、<code>1=C</code>、<code>4/4</code>、速度 90、预置 4 个带全小节休止符 <code>0 - - -</code> 的空白小节，并自动开启键盘输入模式；<b>在左侧任意音轨行或列表空白处点右键</b>可“在上方 / 下方插入新音轨（同组）”或“在末尾插入新音轨（新组）”，新轨自动命名“音轨 N”并支持立即改名、改组别或括号。左侧栏默认宽度已按内容自动计算，打开即可完整显示音轨行控件，无需手动拉伸。</li>
+      <li>“输出方式”可选五种：<b>多轨分行</b>（每条音轨各自成谱，依次换行）、<b>单轨合并</b>（所选音轨合成一个声部，适合只看旋律或和弦；同一列里持续和弦音与重新起音的旋律同音相遇时，新起音的旋律音不再误加延音线，而持续和弦仍按原规则延续；v2.7.6–v2.7.7 修正：单轨合并的时值间距按合并时间网格的真实拍长计算，与多轨分行 / 合唱总谱 / 总谱模式的时值比例一致；每条所选音轨按顺序固定占自己的声部行（四声部合唱即第 1/2/3/4 轨固定在第 0/1/2/3 行；复音轨的和弦音占本轨自己的行段、按音高从高到低排列），同拍同音高的不同音轨各自保留，每一轨的数字、减时线、附点、增时线与时值都和该轨在多轨分行 / 合唱总谱 / 总谱模式中完全一致，不再按音高混排各轨）、<b>合唱总谱</b>（所选音轨在同一系统内自上而下纵向对齐：左侧绘制连括号与声部标签，女高 / 女低 / 男高 / 男低自动缩写为 S. / A. / T. / B.，其余音轨显示原名；各声部小节线与音符纵向对齐，每条音轨的歌词排在该轨音符正下方，多段歌词在该轨下方上下排列；反复、房子、转调、变速等结构记号统一标在首声部上方，力度 / 渐强渐弱则分别画在各自声部上方；v2.7.4 起启用“齐唱转分轨 / 按发声自动显隐声部”）、<b>总谱模式</b>（v2.7.5 新增：同样的多声部纵向对齐总谱，但固定显示全部所选声部，不自动隐藏无发声音符的声部，适合普通乐器 / 合奏总谱）。<b>系统括号与分组（v2.7 新版）</b>：已移除左侧“默认括号”控件，新组和未设置括号的音轨<b>默认不括</b>；每条音轨行第二行是圆角<b>组别胶囊</b>与<b>括号下拉</b>——组别胶囊默认显示“组 1 ▾”（纯数字组名只在内部使用、<b>不显示在谱面上</b>），点击胶囊才弹出编辑 / 选择面板，可直接输入文字组名（如“高声部”“低声部”，文字会写在对应括号左侧）或点选已有组；括号下拉可选<b>方括号</b>、<b>花括号</b>、<b>不括</b>。<b>同组自动同步</b>：同一谱可有多个组，每组各自使用一个括号，同组所有音轨的括号样式自动保持一致，并随音轨上下顺序连续合并绘制；不同组可以使用不同括号（例如高声部用方括号、低声部用花括号），把某轨设成“不括”则该组不画括号。v2.7.3 起按专业总谱样张重绘：方括号竖脊紧贴系统竖线，上下长燕尾越过竖线收成细尖；花括号更修长饱满，尖端搭在系统竖线上、竖脊与方括号上下对齐，中部尖角略向左探出；均按整组高度矢量绘制。每行（系统）头部有一条<b>贯穿整行的连续细竖线</b>，从首声部顶部连通到末声部底部，括号统一锚定在这条竖线旁，组别文字写在括号左侧并留出呼吸间距。简谱文本头部对应 <code>分组:</code> 与各音轨的 <code>组别:</code> / <code>括号:</code> 字段（详见第二节），旧写法 <code>括号: 1 3</code> / <code>括号: 无</code> 仍兼容。<b>调整音轨顺序</b>：按住每条音轨行左侧的 <b>≡</b> 拖动手柄上下拖动即可改变音轨顺序，合唱总谱与多轨分行都按音轨列表的新顺序排列，组别、括号、力度、歌词设置跟随原音轨移动。</li>
+      <li><b>五线谱总谱（v2.8 新增 · 第 5 种输出方式）</b>：左侧“输出方式”选“五线谱总谱”，把所选音轨排成标准五线谱总谱，不改动任何音轨 / 音符 / 时值数据（只读渲染）。
+        <ul>
+          <li><b>谱号与调号/拍号/速度</b>：默认按每轨实际音域自动选高音或低音谱号，也可在音轨行点<b>“谱”</b>按钮指定谱号。支持 14 种调号（含升降号数量）与转调 <code>@转1=G</code>、分数拍号、逐小节速度 <code>@♩=120</code>、临时升降号、附点、休止符、整小节休止、和弦叠写、连音组（三/五/六/七连音括号与连音数）、倚音、跨小节与跨行延音线。</li>
+          <li><b>歌词、和弦与表情记号</b>：每轨多段歌词按音符逐字排在谱表下方并显示“1. / 2.”段号（含 <code>[多字词]</code>、英文按空格分节）；支持力度 <code>@mf</code>、<code>@f</code> 等、渐强 / 渐弱发夹线 <code>@cresc</code> / <code>@dim</code>、重音 <code>&gt;</code>、延长记号 <code>*</code>（实际延长时值）、换气 <code>!</code> 及波音 / 颤音 / 回音 / 滑音等装饰音。</li>
+          <li><b>反复、房子与演奏一致性</b>：反复线 <code>||:</code> <code>:||</code>、第一 / 第二房子 <code>@1.</code> <code>@2.</code> 在五线谱上正确绘制；播放与 MIDI 导出与简谱模式共用同一“演奏计划”，按实际演奏顺序展开反复和房子、写入速度与转调 meta，并保留每轨全部歌词通道。</li>
+          <li><b>大谱表与同谱表多声部</b>：按音轨行<b>“谱”</b>按钮设置——<code>谱号</code>（自动 / 高音 / 低音）、<code>同谱表</code> 组名（相邻同组音轨合并到同一张五线谱，多声部用符干上 / 下区分、歌词按轨分行）、<code>大谱表</code> 组名（相邻同组谱表以左侧花括号连接并共用贯穿小节线，如钢琴右手高音谱号 + 左手低音谱号）。简谱文本中对应音轨字段 <code>谱号:</code>、<code>同谱表:</code>、<code>大谱表:</code>，导出简谱文本时自动保留。</li>
+        </ul>
+      </li>
+      <li><b>音轨行操作（v2.7）</b>：每条音轨行显示两行——第一行是拖动柄、选择框、可直接点击修改的<b>音轨名</b>（回车或失焦保存，留空自动恢复“音轨 N”）、<b>词</b> 歌词按钮、<b>谱</b> 五线谱设置按钮（谱号 / 同谱表组 / 大谱表组，v2.8）与 <b>▶</b> 试听；第二行是<b>组别胶囊</b>（点击弹出编辑 / 选择面板）与<b>括号</b>下拉，下面一行小字显示音色、音符数与拍数（键盘输入时会实时刷新）。<b>工具栏“新建简谱”（Ctrl+N）</b>可一键从空白开始：默认创建 1 条“旋律”轨、<code>1=C</code>、<code>4/4</code>、速度 90、预置 4 个带全小节休止符 <code>0 - - -</code> 的空白小节，并自动开启键盘输入模式；<b>在左侧任意音轨行或列表空白处点右键</b>可“在上方 / 下方插入新音轨（同组）”或“在末尾插入新音轨（新组）”，新轨自动命名“音轨 N”并支持立即改名、改组别或括号。左侧栏默认宽度已按内容自动计算，打开即可完整显示音轨行控件，无需手动拉伸。</li>
       <li><b>音轨排序与括选提示</b>：音轨较多时列表自动出现滚动条；拖动手柄悬停显示提示，拖动时在插入位置显示蓝色横线。</li>
       <li>点击音轨右侧的 ▶ 可试听该音轨音色。</li>
     </ul>

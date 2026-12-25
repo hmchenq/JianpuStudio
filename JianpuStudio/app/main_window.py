@@ -26,7 +26,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QAbstractButton, QApplication,
 from . import APP_EN_NAME, APP_NAME, __version__, create_qsettings
 from .demo import DEMOS
 from .dialogs import (API_BASE_KEY, API_KEY_KEY, API_MODEL_KEY, EXPORT_SCALE_KEY, HelpDialog,
-                      RecognizeDialog, SettingsDialog)
+                      RecognizeDialog, SettingsDialog, StaffTrackDialog)
+from .ocr_local import (OCR_CLS_KEY, OCR_DET_KEY, OCR_REC_KEY, configure_local_ocr)
 from .entry_keys import (ENTRY_ACTION_LABELS, key_event_token, load_entry_keys, normalize_key_token, pretty_key)
 from .fuzzy import FUZZY_CHOICES, FUZZY_DEFAULT, FUZZY_KEYS, fuzzy_correct
 from .jianpu_line import convert_notes_to_grace
@@ -705,8 +706,17 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = create_qsettings()
         self.mode = str(self.settings.value("output/mode", "multi") or "multi")
-        if self.mode not in ("multi", "single", "choir", "score"):
+        if self.mode not in ("multi", "single", "choir", "score", "staff"):
             self.mode = "multi"
+        # 本地 OCR 模型路径：留空使用内置模型；路径来自设置页“本地 OCR 模型”
+        try:
+            configure_local_ocr(
+                str(self.settings.value(OCR_DET_KEY, "") or ""),
+                str(self.settings.value(OCR_REC_KEY, "") or ""),
+                str(self.settings.value(OCR_CLS_KEY, "") or ""),
+            )
+        except Exception:
+            configure_local_ocr("", "", "")
         self.score: Score = Score()
         self.opts: RenderOptions = self._load_opts()
         self.player = PlaybackEngine()
@@ -1223,27 +1233,36 @@ class MainWindow(QMainWindow):
         self.radio_choir.setToolTip("合唱/合奏总谱排版：各声部在同一系统内纵向对齐，小节线贯穿对齐；按小节检查是否有发声音符，自动隐藏整小节无音符的声部（齐唱转分轨）；每轨歌词排在该轨音符正下方")
         self.radio_score = QRadioButton("总谱模式：多声部纵向对齐（固定显示全部声部）")
         self.radio_score.setToolTip("普通乐器/合奏总谱排版：与合唱总谱一样多声部纵向对齐，但始终固定显示全部音轨，不启用“按发声自动显隐声部”；适合钢琴伴奏、器乐合奏等总谱")
+        self.radio_staff = QRadioButton("五线谱总谱：高/低音谱号 · 大谱表 / 同谱表多声部")
+        self.radio_staff.setToolTip("第 5 种输出方式（五线谱）：自动/指定高音或低音谱号、调号与临时升降号、拍号、速度、反复与房子、转调与逐小节变速；\n"
+                                    "支持每轨多段歌词、和弦、力度/渐强渐弱/重音/延长/换气/装饰音；可在音轨行“谱”按钮设置同谱表组或钢琴大谱表组。\n"
+                                    "不改变原有 4 种简谱输出方式。")
         self._mode_group = QButtonGroup(self)
         self._mode_group.addButton(self.radio_multi)
         self._mode_group.addButton(self.radio_single)
         self._mode_group.addButton(self.radio_choir)
         self._mode_group.addButton(self.radio_score)
+        self._mode_group.addButton(self.radio_staff)
         if self.mode == "single":
             self.radio_single.setChecked(True)
         elif self.mode == "choir":
             self.radio_choir.setChecked(True)
         elif self.mode == "score":
             self.radio_score.setChecked(True)
+        elif self.mode == "staff":
+            self.radio_staff.setChecked(True)
         else:
             self.radio_multi.setChecked(True)
         self.radio_multi.toggled.connect(self._on_mode_toggled)
         self.radio_single.toggled.connect(self._on_mode_toggled)
         self.radio_choir.toggled.connect(self._on_mode_toggled)
         self.radio_score.toggled.connect(self._on_mode_toggled)
+        self.radio_staff.toggled.connect(self._on_mode_toggled)
         fm.addWidget(self.radio_multi)
         fm.addWidget(self.radio_single)
         fm.addWidget(self.radio_choir)
         fm.addWidget(self.radio_score)
+        fm.addWidget(self.radio_staff)
         v.addWidget(g_mode)
 
         # ---- 节奏自动对齐（模糊处理）
@@ -2485,6 +2504,14 @@ class MainWindow(QMainWindow):
                 ed_name.setToolTip("点击修改音轨名称，回车确认；留空恢复默认名")
                 ed_name.editingFinished.connect(lambda idx=i, ed=ed_name: self._on_track_name_edited(idx, ed))
                 self._track_name_edits.append((i, ed_name))
+                btn_staff = QPushButton("谱")
+                btn_staff.setFixedSize(28, 28)
+                btn_staff.setCursor(Qt.PointingHandCursor)
+                btn_staff.setStyleSheet(row_btn_qss)
+                _scfg = self._staff_cfg_summary(t)
+                btn_staff.setToolTip("五线谱设置（谱号 / 同谱表组 / 大谱表组）\n当前：" + _scfg +
+                                     "\n仅影响“五线谱总谱”输出方式，不改变简谱与音轨数据")
+                btn_staff.clicked.connect(lambda _c=False, idx=i: self._open_staff_track_dialog(idx))
                 btn_lyr = QPushButton("词")
                 btn_lyr.setFixedSize(28, 28)
                 btn_lyr.setCursor(Qt.PointingHandCursor)
@@ -2503,6 +2530,7 @@ class MainWindow(QMainWindow):
                 h.addWidget(handle)
                 h.addWidget(cb)
                 h.addWidget(ed_name, 1)
+                h.addWidget(btn_staff)
                 h.addWidget(btn_lyr)
                 h.addWidget(btn_prev)
                 vr.addLayout(h)
@@ -2588,7 +2616,7 @@ class MainWindow(QMainWindow):
                 lb_info = QLabel(f"{len(t.notes)} 个音符 · {beats:g} 拍")
                 lb_info.setObjectName("hint")
                 lb_info.setStyleSheet("color:#9A9A9A;font-size:11px;background:transparent;")
-                lb_info.setToolTip(f"{t.instrument_name} · {len(t.notes)} 个音符 · {beats:g} 拍")
+                lb_info.setToolTip(f"{t.instrument_name} · {len(t.notes)} 个音符 · {beats:g} 拍 · 五线谱：{_scfg}")
                 h3.addWidget(icombo, 1)
                 h3.addWidget(lb_info, 0)
                 vr.addLayout(h3)
@@ -2616,7 +2644,7 @@ class MainWindow(QMainWindow):
                 try:
                     txt = f"{len(t.notes)} 个音符 · {float(t.end):g} 拍"
                     lb.setText(txt)
-                    lb.setToolTip(f"{t.instrument_name} · {len(t.notes)} 个音符 · {float(t.end):g} 拍")
+                    lb.setToolTip(f"{t.instrument_name} · {len(t.notes)} 个音符 · {float(t.end):g} 拍 · 五线谱：{self._staff_cfg_summary(t)}")
                 except Exception:
                     pass
 
@@ -3044,7 +3072,9 @@ class MainWindow(QMainWindow):
     def _on_mode_toggled(self, checked: bool):
         if self._loading_opts:
             return
-        if self.radio_score.isChecked():
+        if self.radio_staff.isChecked():
+            new_mode = "staff"
+        elif self.radio_score.isChecked():
             new_mode = "score"
         elif self.radio_choir.isChecked():
             new_mode = "choir"
@@ -3061,8 +3091,9 @@ class MainWindow(QMainWindow):
         self.settings.setValue("output/mode", self.mode)
         self._apply_opts_and_relayout(rebuild_text=True)
         _mode_name = {"multi": "多轨分行", "single": "单轨合并", "choir": "合唱总谱（自动显隐声部）",
-                      "score": "总谱模式（固定显示全部声部）"}.get(self.mode, self.mode)
-        self.status.showMessage("输出方式：" + _mode_name, 3000)
+                      "score": "总谱模式（固定显示全部声部）",
+                      "staff": "五线谱总谱（音轨行“谱”可设谱号/同谱表/大谱表）"}.get(self.mode, self.mode)
+        self.status.showMessage("输出方式：" + _mode_name, 3000 if self.mode != "staff" else 6000)
 
     # ================================================================== 外观设置槽
     def _set_opt(self, key: str, value):
@@ -3175,6 +3206,47 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         self._fill_lyric_channel_menu(menu, track_idx)
         menu.exec(global_pos)
+
+    @staticmethod
+    def _staff_cfg_summary(t: Track) -> str:
+        clef = {"auto": "谱号自动", "treble": "高音谱号", "bass": "低音谱号"}.get(
+            str(getattr(t, "staff_clef", "auto") or "auto"), "谱号自动")
+        parts = [clef]
+        sp = str(getattr(t, "staff_part", "") or "").strip()
+        gp = str(getattr(t, "grand_part", "") or "").strip()
+        if sp:
+            parts.append(f"同谱表 {sp}")
+        if gp:
+            parts.append(f"大谱表 {gp}")
+        return " · ".join(parts)
+
+    def _open_staff_track_dialog(self, idx: int):
+        if not (0 <= idx < len(self.score.tracks)):
+            return
+        tr = self.score.tracks[idx]
+        staff_parts = [str(getattr(t, "staff_part", "") or "").strip() for t in self.score.tracks]
+        grand_parts = [str(getattr(t, "grand_part", "") or "").strip() for t in self.score.tracks]
+        dlg = StaffTrackDialog(self, tr, staff_parts=staff_parts, grand_parts=grand_parts)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        clef, s_part, g_part = dlg.values()
+        if (clef == getattr(tr, "staff_clef", "auto") and s_part == getattr(tr, "staff_part", "")
+                and g_part == getattr(tr, "grand_part", "")):
+            return
+        if self.player.playing or self._was_playing:
+            self._stop_playback()
+        tr.staff_clef = clef
+        tr.staff_part = s_part
+        tr.grand_part = g_part
+        self._clear_selection(clear_beat=False)
+        self._rebuild_track_list()
+        self._apply_opts_and_relayout(rebuild_text=True)
+        cfg = self._staff_cfg_summary(tr)
+        if self.mode == "staff":
+            self.status.showMessage(f"五线谱设置已更新：{tr.name} → {cfg}", 4500)
+        else:
+            self.status.showMessage(
+                f"五线谱设置已保存：{tr.name} → {cfg}。切换到“五线谱总谱”输出方式即可查看（当前简谱输出不受影响）", 6000)
 
     def _clear_track_lyrics(self, track_idx: int):
         if not (0 <= track_idx < len(self.score.tracks)):
@@ -3752,14 +3824,15 @@ class MainWindow(QMainWindow):
             self.status.showMessage(f"示例加载失败：{e}", 5000)
             return
         # 示例自带分组括号（如四声部密集示例）：自动切到合唱总谱模式以展示按组系统括号
-        if "分组:" in dsl and self.mode not in ("choir", "score"):
+        if "分组:" in dsl and self.mode not in ("choir", "score", "staff"):
             self.mode = "choir"
-            for r in (self.radio_multi, self.radio_single, self.radio_choir, self.radio_score):
+            all_radios = (self.radio_multi, self.radio_single, self.radio_choir, self.radio_score, self.radio_staff)
+            for r in all_radios:
                 r.blockSignals(True)
             try:
                 self.radio_choir.setChecked(True)
             finally:
-                for r in (self.radio_multi, self.radio_single, self.radio_choir, self.radio_score):
+                for r in all_radios:
                     r.blockSignals(False)
             self.settings.setValue("output/mode", self.mode)
         self.score = score
@@ -3857,6 +3930,15 @@ class MainWindow(QMainWindow):
             # v2.7.4：自定义音色库、每轨端口/通道已写回 Track / QSettings
             self.custom_instruments = load_custom_instruments(self.settings)
             self.player.custom_instruments = self.custom_instruments
+            try:
+                configure_local_ocr(str(vals.get(OCR_DET_KEY, "") or ""),
+                                    str(vals.get(OCR_REC_KEY, "") or ""),
+                                    str(vals.get(OCR_CLS_KEY, "") or ""))
+            except ValueError as e:
+                # 路径在保存前被改动/删除：回退内置模型，不阻断其它设置保存
+                configure_local_ocr("", "", "")
+                QMessageBox.warning(self, "本地 OCR 模型加载失败",
+                                    f"{e}\n已临时回退到内置模型，请到“设置 → 本地 OCR”重新选择模型文件。")
             self._rebuild_track_list()
             self._apply_opts_and_relayout(rebuild_text=True)
             if self._input_mode:
@@ -3982,7 +4064,8 @@ class MainWindow(QMainWindow):
             return
         mode_txt = {"multi": "多轨（每条音轨一个 MIDI 轨）",
                     "choir": "合唱总谱（按音轨分轨导出）",
-                    "score": "总谱模式（按音轨分轨导出）"}.get(self.mode, "单轨（合并所选音轨）")
+                    "score": "总谱模式（按音轨分轨导出）",
+                    "staff": "五线谱总谱（按音轨分轨导出）"}.get(self.mode, "单轨（合并所选音轨）")
         self.status.showMessage(f"已导出 MIDI：{path}（已展开反复/房子，含变速、力度与全部歌词通道）", 6000)
         QMessageBox.information(self, "导出成功",
                                 f"已导出 MIDI（{mode_txt}，{len(sel)} 条音轨参与；反复/房子已按实际演奏展开，"
@@ -4206,10 +4289,10 @@ class MainWindow(QMainWindow):
             sections = scan_text_tokens(text)
         except Exception:
             return None
-        # 当前乐谱音轨号 -> 文本中分节号（文本只包含勾选/有音符的音轨）
-        emitted = [i for i, t in enumerate(self.score.tracks) if t.notes and t.selected]
+        # 当前乐谱音轨号 -> 文本中分节号（与 score_to_text 一致：勾选的音轨全部输出，包括暂时空白的音轨；全未勾选时输出全部）
+        emitted = [i for i, t in enumerate(self.score.tracks) if getattr(t, "selected", False)]
         if not emitted:
-            emitted = [i for i, t in enumerate(self.score.tracks) if t.notes]
+            emitted = list(range(len(self.score.tracks)))
         pairs: list[tuple[int, int]] = []
         for per_tone in (getattr(sym, "tone_src", None) or []):
             for pair in (per_tone or []):
@@ -4845,13 +4928,16 @@ class MainWindow(QMainWindow):
             self._stop_playback()
         sc = make_blank_score()
         # 切到合唱总谱模式：后续插入多轨时默认纵向对齐，按组显示系统括号（单轨时同样正常显示）
-        self.mode = "choir"
-        for r in (self.radio_multi, self.radio_single, self.radio_choir, self.radio_score):
+        # 若当前/上次已经是五线谱总谱，则保持五线谱方式，新建空白后也按五线谱预览
+        new_mode = "staff" if self.mode == "staff" else "choir"
+        self.mode = new_mode
+        all_radios = (self.radio_multi, self.radio_single, self.radio_choir, self.radio_score, self.radio_staff)
+        for r in all_radios:
             r.blockSignals(True)
         try:
-            self.radio_choir.setChecked(True)
+            (self.radio_staff if new_mode == "staff" else self.radio_choir).setChecked(True)
         finally:
-            for r in (self.radio_multi, self.radio_single, self.radio_choir, self.radio_score):
+            for r in all_radios:
                 r.blockSignals(False)
         self.settings.setValue("output/mode", self.mode)
         self._set_score(sc, "")

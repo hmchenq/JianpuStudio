@@ -626,6 +626,35 @@ def parse_jianpu_text(text: str) -> Score:
                     raise JianpuParseError(f"无法识别的 MIDI 通道 “{chv}”（应为 1-16 或“自动”）", lineno)
                 current["channel"] = int(cm.group(0)) - 1
             continue
+        # v2.8 五线谱设置：谱号 / 同谱表组 / 大谱表组（只影响五线谱输出，不改变音轨数据）
+        m = re.match(r"^(?:谱号|clef)\s*[:：]\s*(.*)$", s, re.I)
+        if m and current is not None:
+            cv = m.group(1).strip().lower()
+            if cv in ("", "auto", "自动", "按音域", "自动选"):
+                current["staff_clef"] = "auto"
+            elif cv in ("treble", "高音", "高音谱号", "g", "g谱号"):
+                current["staff_clef"] = "treble"
+            elif cv in ("bass", "低音", "低音谱号", "f", "f谱号"):
+                current["staff_clef"] = "bass"
+            else:
+                raise JianpuParseError(f"无法识别的谱号 “{m.group(1).strip()}”（可用：自动 / 高音 / 低音）", lineno)
+            continue
+        m = re.match(r"^(?:同谱表|共用谱表|staffpart)\s*[:：]\s*(.*)$", s, re.I)
+        if m and current is not None:
+            sv = m.group(1).strip()
+            if sv.lower() in ("", "无", "none", "独立", "独立谱表"):
+                current["staff_part"] = ""
+            else:
+                current["staff_part"] = sv
+            continue
+        m = re.match(r"^(?:大谱表|grandstaff|grandpart)\s*[:：]\s*(.*)$", s, re.I)
+        if m and current is not None:
+            gv = m.group(1).strip()
+            if gv.lower() in ("", "无", "none", "独立", "不合并"):
+                current["grand_part"] = ""
+            else:
+                current["grand_part"] = gv
+            continue
         m = re.match(r"^([A-Za-z\u4e00-\u9fff]{1,8})\s*:\s*(.*)$", s)
         if m and m.group(1).strip().lower() in _HEADER_KEYS:
             key = _HEADER_KEYS[m.group(1).strip().lower()]
@@ -722,7 +751,10 @@ def parse_jianpu_text(text: str) -> Score:
         track = Track(name=sec["name"], program=program, notes=[], selected=True,
                       group=group, bracket_style=style if style in _VALID_BRACKET_STYLES else "",
                       instrument_mode=inst_mode, instrument_custom=inst_custom,
-                      midi_port=midi_port, midi_channel=midi_channel)
+                      midi_port=midi_port, midi_channel=midi_channel,
+                      staff_clef=str(sec.get("staff_clef") or "auto"),
+                      staff_part=str(sec.get("staff_part") or ""),
+                      grand_part=str(sec.get("grand_part") or ""))
         notes = _parse_section(score, sec["lines"], track) if sec["lines"] else []
         track.notes = notes
         # 歌词：按音符事件（同起点的和弦视为一个事件，跳过倚音）顺序逐个分配
@@ -864,13 +896,16 @@ def score_to_text(score: Score, mode: str = "single") -> str:
         if group_style_order:
             lines.append("分组: " + "; ".join(f"{g}={BRACKET_STYLE_CN[st]}" for g, st in group_style_order.items()))
     lines.append("")
-    use_sections = ((mode in ("multi", "choir", "score")) or (len(sel_tracks) > 1) or (not legacy_ok)
+    use_sections = ((mode in ("multi", "choir", "score", "staff")) or (len(sel_tracks) > 1) or (not legacy_ok)
                     or any(not _t.notes for _i, _t in sel_tracks)
                     or any(getattr(_t, "name", "旋律") != "旋律" for _i, _t in sel_tracks)
                     or any(str(getattr(_t, "instrument_mode", "auto") or "auto") != "auto"
                            or getattr(_t, "instrument_custom", "")
                            or getattr(_t, "midi_port", "")
                            or int(getattr(_t, "midi_channel", -1) or -1) >= 0
+                           or str(getattr(_t, "staff_clef", "auto") or "auto") != "auto"
+                           or bool(getattr(_t, "staff_part", "") or "")
+                           or bool(getattr(_t, "grand_part", "") or "")
                            for _i, _t in sel_tracks))
 
     def _lyric_token(txt: str) -> str:
@@ -926,6 +961,15 @@ def score_to_text(score: Score, mode: str = "single") -> str:
                 _mc = -1
             if 0 <= _mc <= 15:
                 line_list.append(f"通道: {_mc + 1}")
+            _clef = str(getattr(tr, "staff_clef", "auto") or "auto")
+            if _clef in ("treble", "bass"):
+                line_list.append("谱号: " + ("高音" if _clef == "treble" else "低音"))
+            _sp = str(getattr(tr, "staff_part", "") or "").strip()
+            if _sp:
+                line_list.append(f"同谱表: {_sp}")
+            _gp = str(getattr(tr, "grand_part", "") or "").strip()
+            if _gp:
+                line_list.append(f"大谱表: {_gp}")
         try:
             max_v = max(1, tr.lyric_verse_count())
         except Exception:

@@ -26,19 +26,105 @@ class RecognizeError(RuntimeError):
     pass
 
 
+# 本地 OCR 模型路径设置项（留空 = 使用随程序内置的 PP-OCRv3 ONNX 模型）
+OCR_DET_KEY = "ocr/local_det_model"
+OCR_REC_KEY = "ocr/local_rec_model"
+OCR_CLS_KEY = "ocr/local_cls_model"
+
 _ENGINE = None
 _TEMPLATES: list[tuple[str, np.ndarray]] | None = None
+_MODEL_CFG: dict[str, str] = {"det": "", "rec": "", "cls": ""}
+
+
+def _norm_model_path(path) -> str:
+    return os.path.abspath(os.path.expanduser(str(path).strip())) if str(path or "").strip() else ""
+
+
+def validate_local_ocr_paths(det: str = "", rec: str = "", cls: str = "") -> None:
+    """校验用户提供的本地 ONNX 模型路径。留空表示沿用内置模型。"""
+    labels = {"det": "文字检测模型（det）", "rec": "文字识别模型（rec）", "cls": "方向分类模型（cls）"}
+    for key, raw in (("det", det), ("rec", rec), ("cls", cls)):
+        p = _norm_model_path(raw)
+        if not p:
+            continue
+        if not os.path.exists(p):
+            raise ValueError(f"{labels[key]}不存在：{p}")
+        if not os.path.isfile(p):
+            raise ValueError(f"{labels[key]}不是文件：{p}")
+        if not p.lower().endswith(".onnx"):
+            raise ValueError(f"{labels[key]}需要是 RapidOCR 兼容的 .onnx 模型文件：{p}")
+
+
+def local_ocr_config() -> dict[str, str]:
+    """当前生效的本地 OCR 模型路径（空字符串 = 内置模型）。"""
+    return dict(_MODEL_CFG)
+
+
+def configure_local_ocr(det: str = "", rec: str = "", cls: str = "") -> None:
+    """切换本地 RapidOCR 模型路径（模块级配置）；下次 get_engine 时按新配置重建。"""
+    global _ENGINE, _MODEL_CFG
+    validate_local_ocr_paths(det, rec, cls)
+    new_cfg = {"det": _norm_model_path(det), "rec": _norm_model_path(rec), "cls": _norm_model_path(cls)}
+    if new_cfg == _MODEL_CFG and _ENGINE is not None:
+        return
+    _MODEL_CFG = new_cfg
+    _ENGINE = None
+
+
+def _build_engine(det: str = "", rec: str = "", cls: str = ""):
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+    except Exception as exc:  # pragma: no cover
+        raise RecognizeError(f"本地识别模型加载失败：{exc}") from exc
+    kwargs = {}
+    if det:
+        kwargs["det_model_path"] = det
+    if rec:
+        kwargs["rec_model_path"] = rec
+    if cls:
+        kwargs["cls_model_path"] = cls
+    try:
+        return RapidOCR(**kwargs)
+    except Exception as exc:
+        raise RecognizeError(f"本地识别模型加载失败：{exc}") from exc
 
 
 def get_engine():
     global _ENGINE
     if _ENGINE is None:
-        try:
-            from rapidocr_onnxruntime import RapidOCR
-            _ENGINE = RapidOCR()
-        except Exception as exc:  # pragma: no cover
-            raise RecognizeError(f"本地识别模型加载失败：{exc}") from exc
+        _ENGINE = _build_engine(_MODEL_CFG.get("det", ""), _MODEL_CFG.get("rec", ""),
+                                _MODEL_CFG.get("cls", ""))
     return _ENGINE
+
+
+def describe_local_ocr_config() -> str:
+    """给界面显示的一行本地模型说明。"""
+    cfg = _MODEL_CFG
+    names = {"det": "检测", "rec": "识别", "cls": "方向"}
+    used = [f"{names[k]}={os.path.basename(cfg[k])}" for k in ("det", "rec", "cls") if cfg.get(k)]
+    if not used:
+        return "当前：内置 PP-OCRv3 轻量模型（RapidOCR / Apache-2.0）"
+    return "当前：自定义本地 OCR 模型（" + "，".join(used) + "；未指定项沿用内置）"
+
+
+def test_local_ocr_engine(det: str = "", rec: str = "", cls: str = "") -> tuple[bool, str]:
+    """测试一组路径能否成功构建 RapidOCR 引擎（不替换正在使用的引擎）。"""
+    try:
+        validate_local_ocr_paths(det, rec, cls)
+        eng = _build_engine(_norm_model_path(det), _norm_model_path(rec), _norm_model_path(cls))
+        # 轻量自检：确认检测/识别/分类模块已实际加载
+        mods = []
+        if getattr(eng, "text_detector", None) is not None:
+            mods.append("检测")
+        if getattr(eng, "text_recognizer", None) is not None:
+            mods.append("识别")
+        if getattr(eng, "text_cls", None) is not None and getattr(eng, "use_angle_cls", False):
+            mods.append("方向分类")
+        if not mods:
+            return False, "模型加载后没有可用的检测/识别模块，请检查 ONNX 文件是否与 RapidOCR 兼容。"
+        return True, "加载成功（" + "、".join(mods) + "）。保存并切到该配置后生效。"
+    except Exception as exc:
+        return False, str(exc)
 
 
 # --------------------------------------------------------------------------- 字体模板
