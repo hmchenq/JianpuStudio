@@ -164,9 +164,10 @@ class V28StaffLayoutTests(unittest.TestCase):
 """
         sc, o, lay = _staff(src_d, mpl=1)
         texts = _texts(lay)
-        # 调号 1=D（2 个升号）：至少绘制 2 个调号升号路径（谱面中还有音符前的临时记号）
+        # 调号 1=D（2 个升号）：至少 4 个音乐符号/临时记号路径（谱号改为标准 Unicode 字形文本，不再拆成多条矢量路径）
         paths = _all_paths(lay)
-        self.assertGreater(len(paths), 4)
+        self.assertGreaterEqual(len(paths), 4)
+        self.assertTrue(any(ch in t for t in texts for ch in "\U0001D11E\U0001D122\U0001D121"))
         # 拍号文字 '4' 在首音左侧，音符 box 不压住拍号区域
         fours = [it for pg in lay.pages for it in pg
                  if getattr(it, "kind", "") == "text" and getattr(it, "text", "") == "4"

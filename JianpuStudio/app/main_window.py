@@ -3209,7 +3209,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _staff_cfg_summary(t: Track) -> str:
-        clef = {"auto": "谱号自动", "treble": "高音谱号", "bass": "低音谱号"}.get(
+        clef = {"auto": "谱号自动", "treble": "高音谱号", "bass": "低音谱号", "alto": "中音谱号"}.get(
             str(getattr(t, "staff_clef", "auto") or "auto"), "谱号自动")
         parts = [clef]
         sp = str(getattr(t, "staff_part", "") or "").strip()

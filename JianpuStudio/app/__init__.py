@@ -3,7 +3,7 @@
 import os
 import sys
 
-__version__ = "2.8.0"
+__version__ = "2.8.1"
 APP_NAME = "简谱工坊"
 APP_EN_NAME = "JianpuStudio"
 

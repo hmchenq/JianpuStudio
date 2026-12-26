@@ -125,7 +125,7 @@ class Track:
     # v2.7.5：该轨的歌词通道数（第 1 段默认存在；右键“插入歌词”每次 +1，可保留空通道）
     lyric_channels: int = 1
     # v2.8：五线谱总谱设置（不影响简谱 4 种输出方式、演奏与 MIDI 导出）
-    staff_clef: str = "auto"    # 五线谱谱号："auto"=按音域自动｜"treble"=高音谱号｜"bass"=低音谱号
+    staff_clef: str = "auto"    # 五线谱谱号："auto"=按音域自动｜"treble"=高音谱号｜"bass"=低音谱号｜"alto"=中音谱号
     staff_part: str = ""        # 同谱表组：同一非空值的相邻音轨共用一张五线谱（多声部符干上下区分）
     grand_part: str = ""        # 大谱表组：同一非空值的相邻谱表组成高音+低音大谱表（钢琴左右手）
 

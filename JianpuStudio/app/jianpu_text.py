@@ -636,8 +636,10 @@ def parse_jianpu_text(text: str) -> Score:
                 current["staff_clef"] = "treble"
             elif cv in ("bass", "低音", "低音谱号", "f", "f谱号"):
                 current["staff_clef"] = "bass"
+            elif cv in ("alto", "c", "中音", "中音谱号", "c谱号"):
+                current["staff_clef"] = "alto"
             else:
-                raise JianpuParseError(f"无法识别的谱号 “{m.group(1).strip()}”（可用：自动 / 高音 / 低音）", lineno)
+                raise JianpuParseError(f"无法识别的谱号 “{m.group(1).strip()}”（可用：自动 / 高音 / 低音 / 中音）", lineno)
             continue
         m = re.match(r"^(?:同谱表|共用谱表|staffpart)\s*[:：]\s*(.*)$", s, re.I)
         if m and current is not None:
@@ -962,8 +964,8 @@ def score_to_text(score: Score, mode: str = "single") -> str:
             if 0 <= _mc <= 15:
                 line_list.append(f"通道: {_mc + 1}")
             _clef = str(getattr(tr, "staff_clef", "auto") or "auto")
-            if _clef in ("treble", "bass"):
-                line_list.append("谱号: " + ("高音" if _clef == "treble" else "低音"))
+            if _clef in ("treble", "bass", "alto"):
+                line_list.append("谱号: " + {"treble": "高音", "bass": "低音", "alto": "中音"}[_clef])
             _sp = str(getattr(tr, "staff_part", "") or "").strip()
             if _sp:
                 line_list.append(f"同谱表: {_sp}")

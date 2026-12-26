@@ -6,8 +6,9 @@
   逐音符播放高亮、点选音符修改与行内歌词编辑都沿用现有通道，不改原有 4 种简谱输出方式；
 - 直接读取 Score / Track / Note 的音高、时值、歌词通道、力度/渐强渐弱/重音/延长/呼吸/装饰音、
   反复与房子、转调、逐小节变速等数据，保证五线谱显示与实际演奏/MIDI 导出使用同一份音轨数据；
-- 所有音乐符号（谱号、升降号、休止符、符尾、括号、延长记号等）都用矢量图元绘制，
-  不依赖系统是否安装音乐字体，离线/打包环境显示一致。
+- 升降号、休止符、符尾、符杠、系统括号、延长记号等均用矢量图元绘制；
+  高音/低音/中音谱号使用标准 Unicode 音乐符号（Windows 自带 Segoe UI Symbol：𝄞 𝄢 𝄡），
+  离线/打包环境无需额外安装音乐字体。
 """
 from __future__ import annotations
 
@@ -321,6 +322,8 @@ class _StaffEngine:
         self.ui_family = o.font_family or "Microsoft YaHei"
         self.cn_family = "Microsoft YaHei"
         self.music_family = "Times New Roman"
+        self.music_symbol_family = "Segoe UI Symbol"
+        self._clef_slot_sp = 2.78   # 行首谱号槽宽（sp），run() 中按实际谱号字形重新计算
         self.lyric_px = max(12.0, self.S * 0.68)
         self.small_px = max(10.0, self.S * 0.54)
         self.dyn_px = max(11.0, self.S * 0.66)
@@ -678,7 +681,7 @@ class _StaffEngine:
         # 谱号：显式指定优先；自动按音域中位音高（C4=60 为界）选择
         for staff in staves:
             clefs = [str(getattr(self.score.tracks[t], "staff_clef", "auto") or "auto") for t in staff.tracks]
-            explicit = [c for c in clefs if c in ("treble", "bass")]
+            explicit = [c for c in clefs if c in ("treble", "bass", "alto")]
             if explicit:
                 staff.clef = explicit[0]
             else:
@@ -726,6 +729,9 @@ class _StaffEngine:
                     for v in range(nv):
                         rows.append((ti, v))
             staff.lyric_rows = rows
+
+        # 各谱表统一使用最宽谱号槽，保证同系统内调号/拍号纵向对齐
+        self._clef_slot_sp = max(2.78, max(self._CLEF_RIGHT_SP.get(st.clef, 3.47) for st in staves) + 0.35)
 
         # 计算全曲密度，决定小节自然宽度
         self.measure_onsets: list[int] = []
@@ -815,64 +821,42 @@ class _StaffEngine:
             self._draw_natural(x, y, sp, color)
 
     def _clef_top_step(self, clef: str) -> int:
-        return 38 if clef == "treble" else 26
+        # 五线谱最上方一条线对应的音级（C0=0）：高音谱号 F5=38、低音谱号 A3=26、中音谱号 G4=32
+        return {"treble": 38, "bass": 26, "alto": 32}.get(clef, 38)
 
     def _y_for_step(self, step: int, top_y: float, sp: float, clef: str) -> float:
         return top_y + (self._clef_top_step(clef) - int(step)) * sp / 2.0
 
-    def _draw_treble_clef(self, cx: float, top_y: float, sp: float):
-        col = self.note_color
-        # 主曲线：绕 G4 线（第二线，top+3sp）螺旋并上下延伸
-        lw = sp * 0.16
-        cmds = [
-            ("M", cx + 0.55 * sp, top_y - 1.35 * sp),
-            ("C", cx + 1.25 * sp, top_y - 0.55 * sp, cx + 0.85 * sp, top_y + 0.45 * sp, cx + 0.15 * sp, top_y + 0.95 * sp),
-            ("C", cx - 0.75 * sp, top_y + 1.55 * sp, cx - 1.10 * sp, top_y + 2.55 * sp, cx - 0.55 * sp, top_y + 3.25 * sp),
-            ("C", cx - 0.10 * sp, top_y + 3.85 * sp, cx + 0.95 * sp, top_y + 3.80 * sp, cx + 1.15 * sp, top_y + 2.95 * sp),
-            ("C", cx + 1.32 * sp, top_y + 2.15 * sp, cx + 0.45 * sp, top_y + 1.62 * sp, cx - 0.22 * sp, top_y + 2.02 * sp),
-            ("C", cx - 0.88 * sp, top_y + 2.42 * sp, cx - 0.75 * sp, top_y + 3.42 * sp, cx + 0.20 * sp, top_y + 3.60 * sp),
-        ]
-        self._path(cmds, fill=False, width=lw, color=col)
-        stem = [
-            ("M", cx + 0.38 * sp, top_y - 0.15 * sp),
-            ("C", cx + 0.58 * sp, top_y + 1.45 * sp, cx + 0.62 * sp, top_y + 3.20 * sp, cx + 0.42 * sp, top_y + 4.68 * sp),
-            ("C", cx + 0.34 * sp, top_y + 5.20 * sp, cx - 0.10 * sp, top_y + 5.40 * sp, cx - 0.46 * sp, top_y + 5.02 * sp),
-        ]
-        self._path(stem, fill=False, width=lw, color=col)
-        # 顶部小环
-        loop = [
-            ("M", cx + 0.55 * sp, top_y - 1.35 * sp),
-            ("C", cx + 1.15 * sp, top_y - 1.65 * sp, cx + 1.12 * sp, top_y - 0.85 * sp, cx + 0.68 * sp, top_y - 0.42 * sp),
-        ]
-        self._path(loop, fill=False, width=lw * 0.9, color=col)
+    # 标准谱号字形：使用 Windows 自带 Segoe UI Symbol 音乐符号（U+1D11E 高音 / U+1D122 低音 / U+1D121 中音），
+    # 形状与通用五线谱图例一致；字形的尺寸/基线按图例比例标定，随谱线间距 sp 缩放。
+    _CLEF_GLYPHS = {"treble": "\U0001D11E", "bass": "\U0001D122", "alto": "\U0001D121"}
+    _CLEF_PX_FACTOR = {"treble": 6.40, "bass": 5.30, "alto": 4.95}   # 字体像素大小 / sp
+    _CLEF_BASE_OFF = {"treble": 3.67, "bass": 4.10, "alto": 3.85}   # 基线相对 top_y（sp）
+    _CLEF_X_OFF = 0.18                                               # 字形左缘相对谱线左端（sp）
+    # 字形右缘相对左端延伸量（sp），用于给调号留出安全间距
+    _CLEF_RIGHT_SP = {"treble": 3.47, "bass": 3.64, "alto": 3.48}
 
-    def _draw_bass_clef(self, cx: float, top_y: float, sp: float):
-        col = self.note_color
-        lw = sp * 0.17
-        cmds = [
-            ("M", cx - 0.72 * sp, top_y + 0.24 * sp),
-            ("C", cx + 0.25 * sp, top_y - 0.08 * sp, cx + 1.12 * sp, top_y + 0.70 * sp, cx + 0.98 * sp, top_y + 1.78 * sp),
-            ("C", cx + 0.86 * sp, top_y + 2.78 * sp, cx + 0.05 * sp, top_y + 3.36 * sp, cx - 0.92 * sp, top_y + 3.62 * sp),
-        ]
-        self._path(cmds, fill=False, width=lw, color=col)
-        self._circle(cx + 1.18 * sp, top_y + 0.52 * sp, 0.20 * sp, col)
-        self._circle(cx + 1.18 * sp, top_y + 1.52 * sp, 0.20 * sp, col)
-
-    def _draw_clef(self, clef: str, cx: float, top_y: float, sp: float):
-        if clef == "bass":
-            self._draw_bass_clef(cx, top_y, sp)
-        else:
-            self._draw_treble_clef(cx, top_y, sp)
+    def _draw_clef(self, clef: str, x: float, top_y: float, sp: float):
+        if clef not in self._CLEF_GLYPHS:
+            clef = "treble"
+        px = self._CLEF_PX_FACTOR[clef] * sp
+        baseline = top_y + self._CLEF_BASE_OFF[clef] * sp
+        self._text(x + self._CLEF_X_OFF * sp, baseline, self._CLEF_GLYPHS[clef], px,
+                   color=self.note_color, family=self.music_symbol_family, align="left")
 
     def _draw_key_signature(self, ks: _KeySig, clef: str, x0: float, top_y: float, sp: float) -> float:
         """在 x0 开始绘制调号，返回占用宽度。"""
-        if clef == "treble":
-            sh_pos = [("F", 5), ("C", 5), ("G", 5), ("D", 5), ("A", 4), ("E", 5), ("B", 4)]
-            fl_pos = [("B", 4), ("E", 5), ("A", 4), ("D", 5), ("G", 4), ("C", 5), ("F", 4)]
-        else:
+        if clef == "alto":
+            # 中音谱号（C 谱号，第三线 = C4）：升号 F4/C4/G4/D4/A3/E4/B3，降号 B3/E4/A3/D4/G3/C4/F4
+            sh_pos = [("F", 4), ("C", 4), ("G", 4), ("D", 4), ("A", 3), ("E", 4), ("B", 3)]
+            fl_pos = [("B", 3), ("E", 4), ("A", 3), ("D", 4), ("G", 3), ("C", 4), ("F", 4)]
+        elif clef == "bass":
             sh_pos = [("F", 3), ("C", 3), ("G", 3), ("D", 3), ("A", 2), ("E", 3), ("B", 2)]
             fl_pos = [("B", 2), ("E", 3), ("A", 2), ("D", 3), ("G", 2), ("C", 3), ("F", 2)]
-        stepw = sp * 0.82
+        else:
+            sh_pos = [("F", 5), ("C", 5), ("G", 5), ("D", 5), ("A", 4), ("E", 5), ("B", 4)]
+            fl_pos = [("B", 4), ("E", 5), ("A", 4), ("D", 5), ("G", 4), ("C", 5), ("F", 4)]
+        stepw = sp * 1.03
         x = x0
         if ks.sharps > 0:
             for i in range(min(ks.sharps, 7)):
@@ -960,13 +944,14 @@ class _StaffEngine:
                          stem_x, y0 - 0.32 * sp)]
             self._path(cmds, fill=False, width=sp * 0.14, color=self.note_color)
 
-    def _draw_fermata(self, x: float, y: float, sp: float):
-        """延长记号：上方弧线 + 下方圆点；y 为符号底边位置。"""
+    def _draw_fermata(self, x: float, y: float, sp: float, below: bool = False):
+        """延长记号：弧线 + 圆点；上方弧线向下弯，下方弧线向上弯。"""
         w = 0.78 * sp
+        s = 1.0 if below else -1.0
         cmds = [("M", x - w, y),
-                ("C", x - w * 0.72, y - 0.78 * sp, x + w * 0.72, y - 0.78 * sp, x + w, y)]
+                ("C", x - w * 0.72, y + s * 0.78 * sp, x + w * 0.72, y + s * 0.78 * sp, x + w, y)]
         self._path(cmds, fill=False, width=sp * 0.14, color=self.note_color)
-        self._circle(x, y - 0.14 * sp, 0.14 * sp, self.note_color)
+        self._circle(x, y - s * 0.14 * sp, 0.14 * sp, self.note_color)
 
     def _draw_breath(self, x: float, y: float, sp: float):
         # 逗号状换气记号
@@ -1053,7 +1038,9 @@ class _StaffEngine:
                 cur, cur_w = [], 0.0
             nat = self._measure_natural_width(m)
             limit = (first_usable if not lines else usable) if not cur else (first_usable if not lines else usable)
-            if cur and (cur_w + nat) > limit:
+            # 指定每行小节数（mpl>0）时不得再按估算宽度提前拆行，否则会出现末行仅 1 小节被推到新页；
+            # 自动换行（mpl<=0）才按自然宽度拆分。
+            if mpl <= 0 and cur and (cur_w + nat) > limit:
                 lines.append(cur)
                 cur, cur_w = [], 0.0
                 limit = usable
@@ -1096,16 +1083,32 @@ class _StaffEngine:
         for ti, tr in self.sel_tracks:
             self.groups.append(GroupInfo(name=tr.name or f"音轨 {ti + 1}", sources=[ti],
                                          start_page=0, end_page=0))
-        # 标签宽度（不显示轨道名称时也保留为 0，避免标题关闭后仍然出现名字）
+        # 左侧标签/系统括号宽度（标签 + 简谱同款括号 + 文字组名）
         self.has_grand_brace = self._any_grand_brace(self.staves)
-        self._label_extra = 12.0 if self.has_grand_brace else 0.0
-        label_w = 0.0
+        self._full_bracket_runs = self._bracket_runs(self.staves)
+        self._has_system_bracket = any(style != "none" for _a, _b, style, _g in self._full_bracket_runs)
+        S0 = self.S
+        w_sp0 = max(2.6, 0.145 * S0)
+        self._bracket_left_px = (w_sp0 + 0.15 * S0 + 0.108 * S0) if self._has_system_bracket else 0.0
+        self._name_right_pad = 4.0 if self._has_system_bracket else 8.0
+        track_names_w = 0.0
         if self.o.show_track_names:
             for st in self.staves:
                 names = " / ".join((self.score.tracks[t].name or f"音轨 {t + 1}") for t in st.tracks)
-                label_w = max(label_w, self._text_w(names, self.small_px, self.ui_family, False))
-            if label_w > 0:
-                label_w = min(150.0, max(34.0, label_w + 10.0 + self._label_extra))
+                track_names_w = max(track_names_w, self._text_w(names, self.small_px, self.ui_family, False))
+        self._track_names_w = track_names_w
+        group_names = sorted({g for _a, _b, _s, g in self._full_bracket_runs if g and not g.isdigit()})
+        grp_px0 = max(11, int(round(S0 * 0.58)))
+        group_label_w = max([self._text_w(g, grp_px0, self.ui_family, True) for g in group_names] + [0.0])
+        label_w = 0.0
+        if track_names_w > 0:
+            label_w += max(34.0, track_names_w + 10.0)
+        if self._has_system_bracket:
+            label_w += self._bracket_left_px + 4.0
+        if group_label_w > 0:
+            label_w += group_label_w + (6.0 if track_names_w > 0 else 0.0)
+        if label_w > 0:
+            label_w = min(240.0, label_w)
         self.label_w = label_w
         # 谱表高度（含歌词/力度）
         for st in self.staves:
@@ -1148,14 +1151,121 @@ class _StaffEngine:
     def _measure_staff_band(self, st: _Staff):
         sp = self.sp
         above = 2.15 * sp + 5.0
-        dyn_h = (2.25 * sp + 3.0) if st.has_dyn else 0.0
         n_l = len(st.lyric_rows)
         lyric_h = (self.lyric_px * 1.05 + max(0, n_l - 1) * self.lyric_row_step + 4.0) if n_l else 0.0
-        below = 1.45 * sp + 4.0 + dyn_h + lyric_h
+        # 力度/渐强渐弱移到应用音轨上方：下方只保留谱表下沿余量与歌词；上方在逐行排版时按实际内容高度再留力度带
+        below = 1.45 * sp + 4.0 + lyric_h
         st.sp = sp
         st.h_above = above
         st.h_below = below
-        st.slot_h = above + 4.0 * sp + below
+        st.slot_h = above + (2.8 * sp if st.has_dyn else 0.0) + 4.0 * sp + below
+        st._line_above = above
+
+    def _staff_line_top_extent(self, st: _Staff, measures: list[dict], sp: float) -> float:
+        """估算本行该谱表内容向上超出 top_y 的负距离（用于力度带与谱表间距预留）。"""
+        top_step = self._clef_top_step(st.clef)
+        mid_step = top_step - 4
+        ext = 0.0
+        multi_voice = len(st.voices) > 1
+        for m in measures:
+            for ev in st.events_by_measure.get(m["num"], []):
+                if ev.kind != "note" or not ev.spellings:
+                    continue
+                ys = [(top_step - s.step) * sp / 2.0 for s in ev.spellings]
+                if not ys:
+                    continue
+                ext = min(ext, min(ys))
+                if multi_voice:
+                    stem_up = (ev.voice_idx % 2 == 0)
+                else:
+                    avg = sum(s.step for s in ev.spellings) / len(ev.spellings)
+                    stem_up = avg < mid_step
+                if stem_up:
+                    tip = max(ys) - 3.25 * sp
+                    beamed = (ev.note_type >= 3 and ev.flags >= 1 and ev.beam_group)
+                    ext = min(ext, tip - (0.85 * sp if beamed else 0.15 * sp))
+                # 多声部时上方声部的重音在符头上方，下方声部在符头下方（与符干同侧，避开另一声部）
+                accent_above = (multi_voice and ev.voice_idx % 2 == 0) or ((not multi_voice) and not stem_up)
+                if ev.accent and accent_above:
+                    ext = min(ext, min(ys) - 1.70 * sp)
+                fermata_below = multi_voice and (ev.voice_idx % 2 == 1)
+                if ev.fermata and not fermata_below:
+                    fy = min(min(ys) - 0.95 * sp, -0.35 * sp)
+                    ext = min(ext, fy - 0.70 * sp)
+                if ev.breath:
+                    ext = min(ext, min(min(ys) - 1.05 * sp, -0.90 * sp))
+                if ev.ornaments:
+                    nrows = len(self._ornament_labels(ev.ornaments))
+                    oy = min(min(ys) - 1.15 * sp, -0.55 * sp)
+                    ext = min(ext, oy - max(0, nrows - 1) * self.small_px * 1.05 - 1.25 * sp)
+                if ev.graces:
+                    ext = min(ext, min(ys) - 4.0 * sp)
+                if ev.tied_out and any(ev.tied_out) and not stem_up:
+                    ext = min(ext, min(ys) - 1.65 * sp)
+        return ext
+
+    def _staff_line_bottom_extent(self, st: _Staff, measures: list[dict], sp: float) -> float:
+        """估算本行该谱表向下延伸距离（向下符干/符杠），供同谱表多声部歌词避让。"""
+        top_step = self._clef_top_step(st.clef)
+        mid_step = top_step - 4
+        ext = 0.0
+        for m in measures:
+            for ev in st.events_by_measure.get(m["num"], []):
+                if ev.kind != "note" or not ev.spellings:
+                    continue
+                ys = [(top_step - s.step) * sp / 2.0 for s in ev.spellings]
+                if not ys:
+                    continue
+                multi_voice = len(st.voices) > 1
+                if multi_voice:
+                    stem_down = (ev.voice_idx % 2 == 1)
+                else:
+                    avg = sum(s.step for s in ev.spellings) / len(ev.spellings)
+                    stem_down = avg >= mid_step
+                if stem_down:
+                    tip = max(ys) + 3.25 * sp
+                    beamed = (ev.note_type >= 3 and ev.flags >= 1 and ev.beam_group)
+                    ext = max(ext, tip + (0.75 * sp if beamed else 0.15 * sp))
+                accent_below = (multi_voice and ev.voice_idx % 2 == 1) or ((not multi_voice) and not stem_down)
+                if ev.accent and accent_below:
+                    ext = max(ext, max(ys) + 1.65 * sp)
+                if ev.fermata and multi_voice and ev.voice_idx % 2 == 1:
+                    ext = max(ext, max(ys) + 1.90 * sp)
+        return ext
+
+    def _line_content_top_y(self, st: _Staff, measures: list[dict], sp: float) -> float:
+        """按已排好的音符/符干/符杠实际位置求该谱表本行最高内容 y（向上越小）。"""
+        ct = st.top_y
+        for m in measures:
+            for ev in st.events_by_measure.get(m["num"], []):
+                if ev.kind != "note":
+                    continue
+                ys = getattr(ev, "_note_ys", None) or [ev.y]
+                if not ys:
+                    continue
+                ct = min(ct, min(ys))
+                if ev.stem_dir > 0 and getattr(ev, "stem_tip_y", 0.0) > 0:
+                    extra = 0.62 * sp if ev.beam_group else 0.15 * sp
+                    ct = min(ct, ev.stem_tip_y - extra)
+                multi_voice = len(st.voices) > 1
+                accent_above = (multi_voice and ev.voice_idx % 2 == 0) or ((not multi_voice) and ev.stem_dir < 0)
+                if ev.accent and accent_above:
+                    ct = min(ct, min(ys) - 1.70 * sp)
+                fermata_below = multi_voice and (ev.voice_idx % 2 == 1)
+                if ev.fermata and not fermata_below:
+                    fy = min(min(ys) - 0.95 * sp, st.top_y - 0.35 * sp)
+                    ct = min(ct, fy - 0.70 * sp)
+                if ev.breath:
+                    ct = min(ct, min(min(ys) - 1.05 * sp, st.top_y - 0.90 * sp))
+                if ev.ornaments:
+                    nrows = len(self._ornament_labels(ev.ornaments))
+                    oy = min(min(ys) - 1.15 * sp, st.top_y - 0.55 * sp)
+                    ct = min(ct, oy - max(0, nrows - 1) * self.small_px * 1.05 - 1.25 * sp)
+                if ev.graces:
+                    ct = min(ct, min(ys) - 4.0 * sp)
+                if ev.tied_out and any(ev.tied_out) and ev.stem_dir <= 0:
+                    ct = min(ct, min(ys) - 1.65 * sp)
+        return ct
 
     def _split_staves_into_chunks(self) -> list[list[_Staff]]:
         avail = max(240.0, self.H - self.margin_top - self.margin_bottom - 120.0)
@@ -1200,7 +1310,7 @@ class _StaffEngine:
         k = max(0, int(kcnt))
         if k == 0:
             return 0.0
-        return self.sp * (0.82 * (k - 1) + 0.20 + 0.35)
+        return self.sp * (1.03 * (k - 1) + 0.20 + 0.42)
 
     def _line_prefix_width(self, first_line: bool, key_count: int | None = None) -> float:
         """行首“谱号+调号(+拍号)”总宽，保证首个音符/倚音不压谱号、调号、拍号。"""
@@ -1209,8 +1319,8 @@ class _StaffEngine:
             kcnt = max(0, ks.sharps + ks.flats)
         else:
             kcnt = max(0, int(key_count))
-        # 谱号基点到调号起点：高音谱号曲线最右缘约在 2.37sp 处，调号升号半宽约 0.20sp
-        clef_to_key = self.sp * 2.78
+        # 谱号槽（按实际谱号字形最大宽度统一预留）到调号起点
+        clef_to_key = self.sp * self._clef_slot_sp
         key_w = self._key_sig_advance(kcnt)
         if first_line:
             # 拍号槽 + 首音前（含倚音）安全余量
@@ -1270,16 +1380,35 @@ class _StaffEngine:
         S = self.S
         sp = self.sp
         first_line = (line_idx_global == 0)
-        # 整组系统高度（含顶部速度/房子区与底部）
+        # 整组系统高度（含顶部速度/房子区与底部）；力度/渐强渐弱在所属音轨谱表上方预留
         top_reserve = 2.9 * sp + 10.0
         grand_gap = 8.0
         normal_gap = 14.0
+        line_aboves: list[float] = []
+        lyric_shifts: list[float] = []
+        base_ly = self.lyric_px * 0.95 + 2.0
+        for si, st in enumerate(staves):
+            ext = self._staff_line_top_extent(st, measures, sp)
+            need_above = st.h_above
+            if st.has_dyn:
+                if si == 0:
+                    need_above = max(need_above, 4.35 * sp, -ext + 2.75 * sp)
+                else:
+                    need_above = max(need_above, 3.05 * sp, -ext + 2.75 * sp)
+            line_aboves.append(need_above)
+            # 同谱表多声部时向下符干/符杠会伸到谱表下方，歌词需整体再下移避让
+            bext = self._staff_line_bottom_extent(st, measures, sp)
+            if st.lyric_rows:
+                required = bext + 0.35 * sp + self.lyric_px * 0.90
+                lyric_shifts.append(max(0.0, required - base_ly))
+            else:
+                lyric_shifts.append(0.0)
         total_h = top_reserve
         for i, st in enumerate(staves):
             if i > 0:
                 prev = staves[i - 1]
                 total_h += grand_gap if (st.grand_part and prev.grand_part == st.grand_part) else normal_gap
-            total_h += st.slot_h
+            total_h += line_aboves[i] + 4.0 * sp + st.h_below + lyric_shifts[i]
         # 页面剩余空间不足 -> 换页
         content_bottom = self.H - self.margin_bottom
         if self.y + total_h > content_bottom and self.y > self.margin_top + 20.0:
@@ -1293,10 +1422,11 @@ class _StaffEngine:
                 prev = staves[i - 1]
                 cursor += grand_gap if (st.grand_part and prev.grand_part == st.grand_part) else normal_gap
             st.slot_top = cursor
-            st.top_y = cursor + st.h_above
+            st._line_above = line_aboves[i]
+            st.top_y = cursor + line_aboves[i]
             st.bottom_y = st.top_y + 4.0 * sp
-            # 歌词基线
-            ly_base = st.bottom_y + (2.25 * sp + 4.0 if st.has_dyn else 0.0) + self.lyric_px * 0.95 + 2.0
+            # 歌词基线：力度已移到谱表上方；同谱表多声部再下移避让向下符干/符杠
+            ly_base = st.bottom_y + base_ly + lyric_shifts[i]
             st.lyric_first_baseline = {}
             rows_by_track: dict[int, list[int]] = {}
             for ri, (ti, verse) in enumerate(st.lyric_rows):
@@ -1304,7 +1434,7 @@ class _StaffEngine:
             for ti, ris in rows_by_track.items():
                 st.lyric_first_baseline[ti] = ly_base + min(ris) * self.lyric_row_step
             st._lyric_base = ly_base
-            cursor += st.slot_h
+            cursor += line_aboves[i] + 4.0 * sp + st.h_below + lyric_shifts[i]
         sys_bottom = cursor
 
         # 左右布局参数
@@ -1371,18 +1501,17 @@ class _StaffEngine:
                 yy = top + k * sp
                 self._line(staff_x0, yy, sys_right, yy, max(0.75, sp * 0.072),
                            mix(self.note_color, self.o.page_bg, 0.18), cap="flat")
-            # 名称（必要时让开大谱表花括号）
-            if self.label_w > 0:
+            # 名称（位于系统括号/文字组别左侧，避免与简谱同款括号重叠）
+            if self.label_w > 0 and self._track_names_w > 0:
                 nm = " / ".join((self.score.tracks[t].name or f"音轨 {t + 1}") for t in st.tracks)
-                label_x = staff_x0 - (20.0 if self.has_grand_brace else 8.0)
+                label_x = staff_x0 - self._bracket_left_px - self._name_right_pad
                 self._text(label_x, (top + bottom) / 2.0 + self.small_px * 0.34, nm,
                            self.small_px, color=self.note_color, family=self.ui_family,
                            bold=False, align="right")
-            # 谱号
-            clef_cx = staff_x0 + sp * 1.05
-            self._draw_clef(st.clef, clef_cx, top, sp)
-            # 调号（在谱号右侧留出安全间距，避免升号压到高音谱号上端曲线）
-            ks_x = staff_x0 + sp * 2.78
+            # 谱号（标准符号字形，左端贴近系统竖线）
+            self._draw_clef(st.clef, staff_x0, top, sp)
+            # 调号（统一谱号槽右侧，避免谱号与调号/首音重叠）
+            ks_x = staff_x0 + sp * self._clef_slot_sp
             ks_w = self._draw_key_signature(line_ks, st.clef, ks_x, top, sp)
             # 拍号（仅首行，或本行首小节拍号变化——目前拍号全曲不变）
             if first_line:
@@ -1427,56 +1556,206 @@ class _StaffEngine:
         # ---------- 行内转调/变速/房子与力度/渐强渐弱
         self._draw_system_marks(staves, measures, sys_top, top_staff.top_y, sp, first_line, line_idx)
 
-        # ---------- 每谱表逐小节绘制音符/休止/歌词/记号
-        for st in staves:
-            self._draw_staff_music(st, measures, line_idx, sys_top)
+        # ---------- 每谱表逐小节绘制音符/休止/歌词/记号（顶部谱表需要避开房子/转调文字，力度再抬高一些）
+        for si, st in enumerate(staves):
+            self._draw_staff_music(st, measures, line_idx, sys_top, is_top=(si == 0))
         # 记录本行底 y
         self.y = sys_bottom + 10.0
 
     # ------------------------------------------------------------------ 系统括号
-    def _draw_system_brackets(self, staves: list[_Staff], staff_x0: float, sp: float):
-        # 1) 大谱表：相邻且 grand_part 相同的谱表，用花括号连接
+    def _bracket_runs(self, staves: list[_Staff]) -> list[tuple[int, int, str, str]]:
+        """按音轨组别/括号样式计算系统括号分段 (i0, i1, style, group_label)。
+        - 大谱表（相邻且 grand_part 相同）至少 2 张谱表：默认花括号；若简谱版“括号”选为方括号或花括号则沿用所选样式；
+        - 普通组：相邻且同组名 + 同括号样式，方括号/花括号画对应括号；选“不括”但组名为文字时仅显示组名；
+        - 与简谱版完全一致的样式语义：square 方括号 / brace 花括号 / none 不括。"""
+        runs: list[tuple[int, int, str, str]] = []
+        n = len(staves)
         i = 0
-        while i < len(staves):
-            gp = staves[i].grand_part
-            j = i + 1
-            if gp:
-                while j < len(staves) and staves[j].grand_part == gp:
-                    j += 1
-            if j - i >= 2:
-                yt = staves[i].top_y
-                yb = staves[j - 1].bottom_y
-                self._draw_brace(staff_x0 - sp * 0.92, yt, yb, width=max(7.0, sp * 0.90))
-            i = j
-        # 2) 系统括号：依据音轨 group 与 bracket_style（square/brace）跨相邻谱表
-        i = 0
-        while i < len(staves):
+        while i < n:
             tr0 = self.score.tracks[staves[i].tracks[0]]
             gname = str(getattr(tr0, "group", "1") or "1").strip() or "1"
             style = str(getattr(tr0, "bracket_style", "none") or "none").strip()
+            gp = str(getattr(staves[i], "grand_part", "") or "").strip()
+            if gp:
+                j = i + 1
+                while j < n and str(getattr(staves[j], "grand_part", "") or "").strip() == gp:
+                    j += 1
+                if j - i >= 2:
+                    runs.append((i, j, style if style in ("square", "brace") else "brace", gname))
+                    i = j
+                    continue
+            # 普通多谱表组：同组名且同括号样式（且不与大谱表交叉）
             j = i + 1
-            if style in ("square", "brace"):
-                while j < len(staves):
-                    trj = self.score.tracks[staves[j].tracks[0]]
-                    gj = str(getattr(trj, "group", "1") or "1").strip() or "1"
-                    stj = str(getattr(trj, "bracket_style", "none") or "none").strip()
-                    if gj == gname and stj == style:
-                        j += 1
-                    else:
-                        break
-            if style in ("square", "brace") and j - i >= 2:
-                yt = staves[i].top_y - sp * 0.18
-                yb = staves[j - 1].bottom_y + sp * 0.18
-                xb = staff_x0 - sp * (1.75 if self.has_grand_brace else 0.55)
-                if style == "brace":
-                    self._draw_brace(xb - sp * 0.55, yt, yb, width=max(7.0, sp * 0.85))
+            while j < n and not str(getattr(staves[j], "grand_part", "") or "").strip():
+                trj = self.score.tracks[staves[j].tracks[0]]
+                gj = str(getattr(trj, "group", "1") or "1").strip() or "1"
+                stj = str(getattr(trj, "bracket_style", "none") or "none").strip()
+                if gj == gname and stj == style:
+                    j += 1
                 else:
-                    self._draw_square_bracket(xb, yt, yb, sp)
-                # 文字组别（纯数字不显示）
-                if gname and not gname.isdigit():
-                    self._text(xb - sp * 0.9, (yt + yb) / 2.0, gname, max(9.5, self.small_px * 0.9),
-                               color=self.muted, family=self.ui_family, align="right")
-            i = j
+                    break
+            if j - i >= 2:
+                if style in ("square", "brace"):
+                    runs.append((i, j, style, gname))
+                    i = j
+                    continue
+                if not gname.isdigit():
+                    runs.append((i, j, "none", gname))
+                    i = j
+                    continue
+            i += 1
+        return runs
+
+    def _draw_system_brackets(self, staves: list[_Staff], staff_x0: float, sp: float):
+        """系统括号复用简谱版 `_draw_choir_bracket` 的雕刻风矢量样式（方括号 / 花括号）。"""
+        S = self.S
+        label_px = max(12, int(round(S * 0.62)))
+        grp_px = max(11, int(round(S * 0.58)))
+        w_sp = max(2.6, 0.145 * S)
+        x_spine_l = staff_x0 - (w_sp + 0.15 * S)
+        for i0, i1, style, gname in self._bracket_runs(staves):
+            yt = staves[i0].top_y - sp * 0.18
+            yb = staves[i1 - 1].bottom_y + sp * 0.18
+            if style in ("square", "brace"):
+                self._draw_choir_bracket(staff_x0, yt, yb, S, label_px, style=style)
+            if gname and not gname.isdigit():
+                yg = (yt + yb) / 2.0 + grp_px * 0.34
+                if self._has_system_bracket:
+                    gx = staff_x0 - self._bracket_left_px - self._name_right_pad
+                else:
+                    gx = staff_x0 - 8.0
+                if self._track_names_w > 0:
+                    gx -= self._track_names_w + 6.0
+                self._text(gx, yg, gname, grp_px, color=self.note_color,
+                           family=self.ui_family, bold=True, align="right")
+
+    def _draw_choir_bracket(self, x_line: float, y_top: float, y_bot: float, S: float,
+                            label_px: float, style: str | None = None):
+        """与简谱版 layout.LayoutEngine._draw_choir_bracket 同几何的雕刻风系统括号：
+        方括号粗竖脊 + 上下燕尾；花括号上下对称书法曲线、中部左向尖角。"""
+        style = str(style or "none")
+        if style not in ("square", "brace"):
+            return
+        H = y_bot - y_top
+        if H <= 1e-3:
+            return
+        w_sp = max(2.6, 0.145 * S)
+        x_spine_l = x_line - (w_sp + 0.15 * S)
+        if style == "brace":
+            mid = (y_top + y_bot) / 2.0
+            x_tip = x_line + 0.016 * S
+            x_cusp = x_spine_l - 0.108 * S
+            arm = max(1.0, x_tip - x_cusp)
+            x_stem = x_spine_l + 0.60 * w_sp
+            hw_stem = max(1.35, 0.077 * S)
+            h1 = min(H * 0.19, 0.58 * S)
+            h2 = min(H * 0.31, 1.00 * S)
+            if h1 + h2 > H * 0.47:
+                sc = (H * 0.47) / max(h1 + h2, 1e-6)
+                h1 *= sc
+                h2 *= sc
+
+            def _cubic(p0, c1, c2, p3, n):
+                pts = []
+                for k in range(n + 1):
+                    t = k / n
+                    u = 1.0 - t
+                    pts.append((u * u * u * p0[0] + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t * t * t * p3[0],
+                                u * u * u * p0[1] + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t * t * t * p3[1]))
+                return pts
+
+            seg1 = _cubic((x_tip, y_top),
+                          (x_tip - 0.26 * arm, y_top - 0.004 * H),
+                          (x_stem + 0.24 * arm, y_top + 0.012 * H),
+                          (x_stem + 0.045 * arm, y_top + h1 * 0.46), 34)
+            seg1b = _cubic((x_stem + 0.045 * arm, y_top + h1 * 0.46),
+                           (x_stem + 0.008 * arm, y_top + h1 * 0.66),
+                           (x_stem, y_top + h1 * 0.84),
+                           (x_stem, y_top + h1), 22)
+            seg2 = [(x_stem, y_top + h1 + (mid - h2 - (y_top + h1)) * k / 10.0) for k in range(1, 11)]
+            seg3 = _cubic((x_stem, mid - h2),
+                          (x_stem, mid - h2 * 0.46),
+                          (x_stem - (x_stem - x_cusp) * 0.44, mid - 0.030 * H),
+                          (x_cusp, mid), 42)
+            center = seg1 + seg1b + seg2 + seg3
+            arc = [0.0]
+            for k in range(1, len(center)):
+                arc.append(arc[-1] + math.hypot(center[k][0] - center[k - 1][0],
+                                                center[k][1] - center[k - 1][1]))
+            total_len = max(arc[-1], 1e-6)
+            s_hook = min(0.99, (arc[len(seg1) + len(seg1b) - 1]) / total_len)
+            s_stem = min(0.995, (arc[len(seg1) + len(seg1b) + len(seg2) - 1]) / total_len)
+            edge_l: list[tuple[float, float]] = []
+            edge_r: list[tuple[float, float]] = []
+            nc = len(center)
+
+            def _ss(u: float) -> float:
+                u = max(0.0, min(1.0, u))
+                return u * u * (3.0 - 2.0 * u)
+
+            for k, (cx, cy) in enumerate(center):
+                if k == 0:
+                    tx, ty = center[1][0] - cx, center[1][1] - cy
+                elif k == nc - 1:
+                    tx, ty = cx - center[k - 1][0], cy - center[k - 1][1]
+                else:
+                    tx, ty = center[k + 1][0] - center[k - 1][0], center[k + 1][1] - center[k - 1][1]
+                tl = math.hypot(tx, ty) or 1.0
+                nx, ny = -ty / tl, tx / tl
+                s = arc[k] / total_len
+                if k == nc - 1:
+                    hw = 0.0
+                elif s <= s_hook:
+                    u = s / max(s_hook, 1e-6)
+                    hw = hw_stem * (0.035 + 0.965 * (u ** 1.55))
+                elif s <= s_stem:
+                    u = (s - s_hook) / max(s_stem - s_hook, 1e-6)
+                    hw = hw_stem * (1.0 + 0.045 * math.sin(math.pi * u))
+                else:
+                    u = (s - s_stem) / max(1.0 - s_stem, 1e-6)
+                    hw = hw_stem * ((1.0 + 0.22 * math.sin(math.pi * min(1.0, u * 1.12))) * (1.0 - _ss((u - 0.18) / 0.82)))
+                edge_l.append((cx + nx * hw, cy + ny * hw))
+                edge_r.append((cx - nx * hw, cy - ny * hw))
+
+            def _mirror(pt):
+                return pt[0], 2.0 * mid - pt[1]
+
+            poly = list(edge_r)
+            poly += [_mirror(p) for p in reversed(edge_r)]
+            poly += [_mirror(p) for p in edge_l]
+            poly += list(reversed(edge_l))
+            cmds = [("M", poly[0][0], poly[0][1])]
+            cmds += [("L", px_, py_) for px_, py_ in poly[1:]]
+            cmds.append(("Z",))
+            self._path(cmds, fill=True, color=self.note_color)
+            return
+        arm = max(0.49 * S, w_sp + 0.33 * S, label_px * 0.66)
+        xL = x_spine_l
+        xR = x_spine_l + w_sp
+        xTip = xL + arm
+        hk = max(0.31 * S, min(0.068 * H, 0.46 * S))
+        hk = min(hk, H * 0.20)
+        over = min(0.10 * S, hk * 0.34)
+        out_drop = min(0.11 * S, H * 0.12)
+        y_tip_t = y_top - over
+        y_tip_b = y_bot + over
+        y_in_t = y_tip_t + hk
+        y_in_b = y_tip_b - hk
+        y_out_t = y_top + out_drop
+        y_out_b = y_bot - out_drop
+        c_in_x = xR + 0.31 * (xTip - xR)
+        c_out_x = xL + 0.42 * (xTip - xL)
+        bow = min(0.10 * S, (y_out_t - y_tip_t) * 0.18)
+        self._path([
+            ("M", xTip, y_tip_t),
+            ("Q", c_in_x, y_tip_t + 0.50 * hk, xR, y_in_t),
+            ("L", xR, y_in_b),
+            ("Q", c_in_x, y_tip_b - 0.50 * hk, xTip, y_tip_b),
+            ("Q", c_out_x, (y_out_b + y_tip_b) * 0.5 - bow, xL, y_out_b),
+            ("L", xL, y_out_t),
+            ("Q", c_out_x, (y_out_t + y_tip_t) * 0.5 + bow, xTip, y_tip_t),
+            ("Z",),
+        ], fill=True, color=self.note_color)
 
     # ------------------------------------------------------------------ 行内全局/谱表记号
     def _draw_system_marks(self, staves: list[_Staff], measures: list[dict],
@@ -1561,7 +1840,7 @@ class _StaffEngine:
                    family="Times New Roman", bold=False, align="left")
 
     # ------------------------------------------------------------------ 单谱表小节音符
-    def _draw_staff_music(self, st: _Staff, measures: list[dict], line_idx: int, sys_top: float):
+    def _draw_staff_music(self, st: _Staff, measures: list[dict], line_idx: int, sys_top: float, is_top: bool = False):
         sp = st.sp
         S = self.S
         line_first_mnum = measures[0]["num"] if measures else -1
@@ -1577,6 +1856,10 @@ class _StaffEngine:
             if mnum in self.key_change_measures and mnum != line_first_mnum:
                 kw = self._draw_key_signature(ks, st.clef, x0 + sp * 0.55, st.top_y, sp)
                 note_left = x0 + sp * 0.55 + kw + sp * 0.95
+            # 小节含前倚音时预留左侧空间，避免首个音的倚音压到小节线/房子括号
+            evs = st.events_by_measure.get(mnum, [])
+            if any(e.kind == "note" and any(not g.get("after") for g in (e.graces or [])) for e in evs):
+                note_left += sp * 2.10
             note_right = x1 - max(10.0, sp * 1.05)
             if note_right <= note_left:
                 note_right = x1 - 3.0
@@ -1663,6 +1946,9 @@ class _StaffEngine:
                     else:
                         flush_run()
                 flush_run()
+        # 2b) 符杠组统一符干方向与符杠高度：符尾相连的音符只能有一条共用符干/符杠，
+        #     不能先按每个音单独方向画符干、再由符杠组补画另一条（会出现双符干/多余符尾）。
+        self._layout_beam_groups(st, measures, sp)
         # 当前行事件标记页码/行号（供连音线判断跨行）
         for m in measures:
             for ev in st.events_by_measure.get(m["num"], []):
@@ -1698,10 +1984,15 @@ class _StaffEngine:
                 self._draw_flag(ev.stem_x, ev.stem_tip_y, sp, ev.stem_dir > 0, ev.flags)
             for _gid, grp in groups.items():
                 self._draw_beam_group(grp, sp)
-        # 5) 每小节力度/渐强渐弱（谱表下方）
+        # 5) 每小节力度/渐强渐弱（标在应用该符号的音轨/谱表上方，避开该谱表音符、符干与符杠）
         if st.has_dyn:
+            content_top = self._line_content_top_y(st, measures, sp)
+            base_off = 2.75 if is_top else 1.50
+            # 渐强/渐弱发夹线在下基线 yg 以下还延伸 0.57sp；以音符框顶（约 -0.75sp）
+            # 为最高内容基准再留 0.3sp 净空，避免高音（含加线）时发夹线压住符头/加线。
+            dyn_y = min(st.top_y - base_off * sp, content_top - 1.65 * sp)
             for m in measures:
-                self._draw_staff_dynamics(st, m, sp)
+                self._draw_staff_dynamics(st, m, sp, dyn_y)
         # 6) 歌词
         if st.lyric_rows:
             self._draw_staff_lyrics(st, measures, sp)
@@ -1709,6 +2000,45 @@ class _StaffEngine:
         self._draw_ties_for_staff_line(st, measures, line_idx, sp)
         # 8) 连音组括号与连音数（如三连音 3）：跟在符杠之后，按符干方向放在符杠外侧
         self._draw_tuplets_for_line(st, measures, sp)
+
+    def _layout_beam_groups(self, st: _Staff, measures: list[dict], sp: float):
+        """统一同一符杠组内所有音符的符干方向，并先算好共用符杠高度 beam_y/stem_x。"""
+        top_step = self._clef_top_step(st.clef)
+        mid_step = top_step - 4
+        groups: dict[int, list[_Event]] = {}
+        for m in measures:
+            for ev in st.events_by_measure.get(m["num"], []):
+                if ev.kind == "note" and ev.beam_group:
+                    groups.setdefault(ev.beam_group, []).append(ev)
+        for _gid, grp in groups.items():
+            grp.sort(key=lambda e: e.x)
+            if len(st.voices) > 1:
+                grp_dir = 1 if (grp[0].voice_idx % 2 == 0) else -1
+            else:
+                total = 0
+                count = 0
+                for e in grp:
+                    for s in e.spellings:
+                        total += s.step
+                        count += 1
+                avg = total / max(1, count)
+                grp_dir = 1 if avg < mid_step else -1
+            for e in grp:
+                e.stem_dir = grp_dir
+                ys = getattr(e, "_note_ys", None) or [e.y]
+                if grp_dir > 0:
+                    e.stem_x = e.x + 0.58 * sp
+                    e.stem_tip_y = max(ys) - 3.25 * sp
+                else:
+                    e.stem_x = e.x - 0.58 * sp
+                    e.stem_tip_y = min(ys) + 3.25 * sp
+            if grp_dir > 0:
+                beam_y = min(e.stem_tip_y for e in grp) - 0.10 * sp
+            else:
+                beam_y = max(e.stem_tip_y for e in grp) + 0.10 * sp
+            for e in grp:
+                e.beam_y = beam_y
+                e.stem_tip_y = beam_y
 
     def _draw_tuplets_for_line(self, st: _Staff, measures: list[dict], sp: float):
         """为每个连音组绘制括线 + 连音数（3/5/6/7…）；同组只画一次。"""
@@ -1893,47 +2223,56 @@ class _StaffEngine:
                 ydot = yy - 0.5 * sp if (step_i % 2 == 0) else yy
                 for k in range(ev.dots):
                     self._circle(x + (1.02 + k * 0.45) * sp, ydot, max(1.4, sp * 0.17), self.note_color)
-        # 符干（全音符不画符干）
+        # 符干（全音符不画符干）：符杠组共用统一方向与 beam_y，只画一次；单符尾按自身方向画一次
         if whole:
             ev.stem_x = x
             ev.stem_tip_y = ys[0]
         else:
             stem_len = 3.25 * sp
+            lw = max(1.15, sp * 0.13)
             if ev.stem_dir > 0:
-                sx = max(x + 0.58 * sp, x + 0.58 * sp)
-                y_low = max(ys)
-                ev.stem_x = sx
-                ev.stem_tip_y = y_low - stem_len
-                # 若最高音高于普通符干长度，仍保持 3.25sp 从最低音起算
-                self._line(sx, y_low + 0.08 * sp, sx, ev.stem_tip_y,
-                           max(1.15, sp * 0.13), self.note_color, cap="round")
+                sx = x + 0.58 * sp
+                y_anchor = max(ys)
+                tip = (ev.beam_y if ev.beam_group else (y_anchor - stem_len))
+                self._line(sx, y_anchor + 0.08 * sp, sx, tip, lw, self.note_color, cap="round")
             else:
                 sx = x - 0.58 * sp
-                y_high = min(ys)
-                ev.stem_x = sx
-                ev.stem_tip_y = y_high + stem_len
-                self._line(sx, y_high - 0.08 * sp, sx, ev.stem_tip_y,
-                           max(1.15, sp * 0.13), self.note_color, cap="round")
-        # 重音记号 >（放在符干反侧）
+                y_anchor = min(ys)
+                tip = (ev.beam_y if ev.beam_group else (y_anchor + stem_len))
+                self._line(sx, y_anchor - 0.08 * sp, sx, tip, lw, self.note_color, cap="round")
+            ev.stem_x = sx
+            ev.stem_tip_y = tip
+        # 重音记号 >（单声部放在符干反侧；同谱表多声部时放在各自声部外侧，避开另一声部）
+        multi_voice = len(st.voices) > 1
         if ev.accent:
-            ay = (max(ys) + 1.25 * sp) if ev.stem_dir > 0 else (min(ys) - 0.85 * sp)
+            accent_above = (multi_voice and ev.voice_idx % 2 == 0) or ((not multi_voice) and ev.stem_dir < 0)
+            ay = (min(ys) - 0.85 * sp) if accent_above else (max(ys) + 1.25 * sp)
             self._text(x, ay + 0.22 * sp, ">", max(11.0, sp * 1.65), family="Times New Roman",
                        bold=True, align="center")
-        # 延长记号
+        # 延长记号（多声部下方声部放在谱表/音符下方）
         if ev.fermata:
-            fy = min(min(ys) - 0.95 * sp, top_y - 0.35 * sp)
-            self._draw_fermata(x, fy, sp)
-        # 呼吸记号
+            if multi_voice and ev.voice_idx % 2 == 1:
+                fy = max(max(ys) + 0.95 * sp, st.bottom_y + 0.35 * sp)
+                self._draw_fermata(x, fy, sp, below=True)
+            else:
+                fy = min(min(ys) - 0.95 * sp, top_y - 0.35 * sp)
+                self._draw_fermata(x, fy, sp)
+        # 呼吸记号：始终放在谱表上沿附近（不贴在符头旁，避免被误读为符尾/附点）
         if ev.breath:
-            self._draw_breath(x + 0.98 * sp, min(ys) - 0.70 * sp, sp)
+            self._draw_breath(x + 0.98 * sp, min(min(ys) - 0.70 * sp, top_y - 0.55 * sp), sp)
         # 装饰音文字（在音符上方/延长记号上方叠放）
         if ev.ornaments:
             oy = min(min(ys) - 1.15 * sp, top_y - 0.55 * sp)
             row = 0
             labels = self._ornament_labels(ev.ornaments)
             for lab in labels:
-                self._text(x, oy - row * (self.small_px * 1.05), lab, self.small_px * 0.95,
-                           family=self.cn_family, bold=(lab in ("tr", "tr~~~")), align="center")
+                if lab.startswith("tr"):
+                    # 颤音记号按图例用 Times New Roman 粗斜体 tr
+                    self._text(x, oy - row * (self.small_px * 1.05), lab, self.small_px * 1.05,
+                               family="Times New Roman", bold=True, italic=True, align="center")
+                else:
+                    self._text(x, oy - row * (self.small_px * 1.05), lab, self.small_px * 0.95,
+                               family=self.cn_family, bold=False, align="center")
                 row += 1
         # 歌词/表情等用 StaffSym
         ev.sym = self._event_sym(st, ev)
@@ -1959,7 +2298,7 @@ class _StaffEngine:
         small_sp = sp * 0.68
         # 前倚音从主音左侧依次排开
         for k, g in enumerate(pre):
-            gx = ev.x - (1.75 + k * 0.95) * sp
+            gx = ev.x - (2.00 + k * 0.95) * sp
             gy = ev.y - 0.2 * sp
             if ev.stem_dir < 0:
                 gy = ev.y
@@ -1978,6 +2317,10 @@ class _StaffEngine:
             self._ellipse(gx, gy, 0.95 * sp, 0.62 * sp, self.note_color, rot=-20.0)
             sxx = gx + 0.44 * sp
             self._line(sxx, gy, sxx, gy - 2.35 * sp, max(0.95, sp * 0.11), self.note_color, cap="round")
+            if not g.get("long"):
+                # 短倚音加斜线（与前置短倚音一致）
+                self._line(sxx - 0.55 * sp, gy - 0.70 * sp, sxx + 1.25 * sp, gy - 1.75 * sp,
+                           max(0.95, sp * 0.11), self.note_color, cap="round")
             self._draw_flag(sxx, gy - 2.35 * sp, small_sp, True, 1)
 
     def _draw_beam_group(self, grp: list[_Event], sp: float):
@@ -1985,24 +2328,8 @@ class _StaffEngine:
         if not grp:
             return
         stem_up = grp[0].stem_dir > 0
-        # 统一符干长度：取组内最高/最低起点为基准，再拉齐到同一水平符杠
-        lw = max(1.15, sp * 0.13)
-        if stem_up:
-            beam_y = min(e.stem_tip_y for e in grp)
-            # 符杠尽量不低于各音最低符干尖
-            for e in grp:
-                sx = e.stem_x
-                y_from = max(getattr(e, "_note_ys", [e.y])) + 0.08 * sp
-                # 若当前符干尖比 beam_y 低，延长到 beam_y
-                self._line(sx, y_from, sx, beam_y, lw, self.note_color, cap="round")
-                e.stem_tip_y = beam_y
-        else:
-            beam_y = max(e.stem_tip_y for e in grp)
-            for e in grp:
-                sx = e.stem_x
-                y_from = min(getattr(e, "_note_ys", [e.y])) - 0.08 * sp
-                self._line(sx, y_from, sx, beam_y, lw, self.note_color, cap="round")
-                e.stem_tip_y = beam_y
+        # 符干已在 _draw_note_event 中按组统一方向画到同一个 beam_y，这里只画符杠/次级符杠，不再重复画符干
+        beam_y = grp[0].beam_y if grp[0].beam_group else min(e.stem_tip_y for e in grp)
         max_flags = max(e.flags for e in grp)
         x_first = grp[0].stem_x
         x_last = grp[-1].stem_x
@@ -2035,10 +2362,9 @@ class _StaffEngine:
             _flush_seg(seg, seg_pos)
 
     # ---- 力度/渐强渐弱 ---------------------------------------------------
-    def _draw_staff_dynamics(self, st: _Staff, m: dict, sp: float):
+    def _draw_staff_dynamics(self, st: _Staff, m: dict, sp: float, yg: float):
         mnum = m["num"]
         x0, x1 = m["x0"], m["x1"]
-        yg = st.bottom_y + 1.45 * sp
         if mnum in st.dyn:
             self._text(x0 + sp * 0.55, yg, str(st.dyn[mnum]), self.dyn_px,
                        family="Times New Roman", bold=True, italic=True, align="left")
